@@ -1,6 +1,9 @@
 // @ts-nocheck
 import { ValidationError } from 'joi';
 import Docker, {
+    DOWNGRADE_BLOCKED_PREFIX,
+    checkImageDowngrade,
+    splitRepoTag,
     reconcileEnv,
     reconcileLabels,
     reconcileCmd,
@@ -23,6 +26,7 @@ const configurationValid = {
     prune: false,
     dryrun: false,
     multinetworkfallback: true,
+    preventdowngrade: true,
     threshold: 'all',
     mode: 'simple',
     once: true,
@@ -3315,6 +3319,253 @@ describe('performUpdate rollback branch', () => {
             successSpy.mockRestore();
             failureSpy.mockRestore();
             watcherSpy.mockRestore();
+        });
+    });
+
+    describe('Downgrade prevention guard', () => {
+        test('checkImageDowngrade detects older pulled image beyond tolerance', () => {
+            const res = checkImageDowngrade(
+                { Created: '2026-11-27T16:36:11Z' },
+                { Created: '2026-09-29T01:05:39Z' },
+            );
+            expect(res.downgrade).toBe(true);
+            expect(res.reason).toContain('older than current image');
+        });
+
+        test('checkImageDowngrade allows newer image and small clock skew within 60s', () => {
+            expect(
+                checkImageDowngrade(
+                    { Created: '2026-11-27T16:36:11Z' },
+                    { Created: '2026-11-28T02:51:31Z' },
+                ).downgrade,
+            ).toBe(false);
+            expect(
+                checkImageDowngrade(
+                    { Created: '2026-11-27T16:36:11Z' },
+                    { Created: '2026-11-27T16:35:30Z' },
+                ).downgrade,
+            ).toBe(false);
+        });
+
+        test('checkImageDowngrade ignores missing or epoch-zero timestamps', () => {
+            expect(
+                checkImageDowngrade(
+                    { Created: '2026-11-27T16:36:11Z' },
+                    { Created: '0001-01-01T00:00:00Z' },
+                ).downgrade,
+            ).toBe(false);
+            expect(
+                checkImageDowngrade(
+                    { Created: '1970-01-01T00:00:00Z' },
+                    { Created: '2026-11-27T16:36:11Z' },
+                ).downgrade,
+            ).toBe(false);
+            expect(
+                checkImageDowngrade({ Created: '2026-11-27T16:36:11Z' }, {})
+                    .downgrade,
+            ).toBe(false);
+        });
+
+        test('splitRepoTag handles repo:tag and rejects digests or untagged refs', () => {
+            expect(splitRepoTag('superng6/qbittorrent:latest')).toEqual({
+                repo: 'superng6/qbittorrent',
+                tag: 'latest',
+            });
+            expect(splitRepoTag('localhost:5000/app/foo:1.2.3')).toEqual({
+                repo: 'localhost:5000/app/foo',
+                tag: '1.2.3',
+            });
+            expect(splitRepoTag('localhost:5000/app/foo')).toBeUndefined();
+            expect(
+                splitRepoTag('superng6/qbittorrent@sha256:abc123'),
+            ).toBeUndefined();
+        });
+
+        const buildDowngradeMocks = ({
+            oldCreated,
+            newCreated,
+            oldRepoTags = ['my-registry/test/test:latest'],
+            newImageId = 'sha256:stale-old-image',
+        }) => {
+            const currentContainer = {
+                inspect: jest.fn(() =>
+                    Promise.resolve({
+                        Id: 'running-cid',
+                        Name: '/qbittorrent',
+                        Image: 'sha256:healthy-current-image',
+                        State: { Running: true },
+                        Config: { Env: [], Labels: {} },
+                        HostConfig: {},
+                        NetworkSettings: { Networks: {} },
+                    }),
+                ),
+                stop: jest.fn(() => Promise.resolve()),
+                remove: jest.fn(() => Promise.resolve()),
+                rename: jest.fn(() => Promise.resolve()),
+            };
+            const oldImageTagMock = jest.fn(() => Promise.resolve());
+            const oldImageRemoveMock = jest.fn(() => Promise.resolve());
+            const newContainer = {
+                id: 'new-cid',
+                start: jest.fn(() => Promise.resolve()),
+            };
+            const dockerApi = {
+                getContainer: jest.fn(() => Promise.resolve(currentContainer)),
+                createContainer: jest.fn(() => Promise.resolve(newContainer)),
+                pull: jest.fn(() => Promise.resolve()),
+                listImages: jest.fn(() => Promise.resolve([])),
+                getImage: jest.fn((ref) => {
+                    if (ref === 'sha256:healthy-current-image') {
+                        return Promise.resolve({
+                            inspect: () =>
+                                Promise.resolve({
+                                    Id: 'sha256:healthy-current-image',
+                                    Created: oldCreated,
+                                    RepoTags: oldRepoTags,
+                                    Config: { Env: [], Labels: {} },
+                                }),
+                            tag: oldImageTagMock,
+                            remove: oldImageRemoveMock,
+                        });
+                    }
+                    return Promise.resolve({
+                        inspect: () =>
+                            Promise.resolve({
+                                Id: newImageId,
+                                Created: newCreated,
+                                RepoTags: ['my-registry/test/test:latest'],
+                                Config: { Env: [], Labels: {} },
+                            }),
+                        remove: oldImageRemoveMock,
+                    });
+                }),
+                modem: { followProgress: (pullStream, res) => res() },
+            };
+            return {
+                dockerApi,
+                currentContainer,
+                newContainer,
+                oldImageTagMock,
+                oldImageRemoveMock,
+            };
+        };
+
+        const latestContainer = () => ({
+            updateAvailable: true,
+            watcher: 'test',
+            id: 'running-cid',
+            name: 'qbittorrent',
+            labels: {},
+            image: {
+                name: 'test/test',
+                tag: { value: 'latest' },
+                digest: {
+                    watch: true,
+                    value: 'sha256:current',
+                    repo: 'test/test',
+                },
+                registry: { name: 'hub', url: 'my-registry' },
+            },
+            result: { tag: 'latest', digest: 'sha256:target' },
+            updateKind: {
+                kind: 'digest',
+                localValue: 'sha256:current',
+                remoteValue: 'sha256:target',
+            },
+        });
+
+        test('performUpdate blocks downgrade before stopping container and restores mutable tag', async () => {
+            docker.configuration = {
+                ...configurationValid,
+                prune: true,
+                preventdowngrade: true,
+            };
+            const {
+                dockerApi,
+                currentContainer,
+                oldImageTagMock,
+                oldImageRemoveMock,
+            } = buildDowngradeMocks({
+                oldCreated: '2026-11-27T16:36:11Z',
+                newCreated: '2026-09-29T01:05:39Z',
+            });
+            const watcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi,
+                    reconcileContainer: jest.fn(() => Promise.resolve()),
+                });
+
+            await expect(
+                docker.performUpdate(latestContainer()),
+            ).rejects.toThrow(DOWNGRADE_BLOCKED_PREFIX);
+
+            watcherSpy.mockRestore();
+            docker.configuration = configurationValid;
+
+            expect(currentContainer.stop).not.toHaveBeenCalled();
+            expect(currentContainer.remove).not.toHaveBeenCalled();
+            expect(dockerApi.createContainer).not.toHaveBeenCalled();
+            expect(oldImageRemoveMock).not.toHaveBeenCalled();
+            expect(oldImageTagMock).toHaveBeenCalledWith({
+                repo: 'my-registry/test/test',
+                tag: 'latest',
+            });
+        });
+
+        test('performUpdate proceeds normally when pulled image is newer', async () => {
+            docker.configuration = {
+                ...configurationValid,
+                preventdowngrade: true,
+            };
+            const { dockerApi, currentContainer, newContainer } =
+                buildDowngradeMocks({
+                    oldCreated: '2026-11-27T16:36:11Z',
+                    newCreated: '2026-11-28T02:51:31Z',
+                    newImageId: 'sha256:newer-image',
+                });
+            const watcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi,
+                    reconcileContainer: jest.fn(() => Promise.resolve()),
+                });
+
+            await docker.performUpdate(latestContainer());
+
+            watcherSpy.mockRestore();
+            docker.configuration = configurationValid;
+
+            expect(currentContainer.stop).toHaveBeenCalledTimes(1);
+            expect(dockerApi.createContainer).toHaveBeenCalledTimes(1);
+            expect(newContainer.start).toHaveBeenCalledTimes(1);
+        });
+
+        test('performUpdate allows downgrade when preventdowngrade is explicitly false', async () => {
+            docker.configuration = {
+                ...configurationValid,
+                preventdowngrade: false,
+            };
+            const { dockerApi, currentContainer, newContainer } =
+                buildDowngradeMocks({
+                    oldCreated: '2026-11-27T16:36:11Z',
+                    newCreated: '2026-09-29T01:05:39Z',
+                });
+            const watcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi,
+                    reconcileContainer: jest.fn(() => Promise.resolve()),
+                });
+
+            await docker.performUpdate(latestContainer());
+
+            watcherSpy.mockRestore();
+            docker.configuration = configurationValid;
+
+            expect(currentContainer.stop).toHaveBeenCalledTimes(1);
+            expect(dockerApi.createContainer).toHaveBeenCalledTimes(1);
+            expect(newContainer.start).toHaveBeenCalledTimes(1);
         });
     });
 });

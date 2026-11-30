@@ -6,7 +6,12 @@
 // 纯函数单独验证，避免再回归。
 const test = require('node:test');
 const assert = require('node:assert');
-const { compareCreated, decideVerdict } = require('./wud-success-update.js');
+const {
+    compareCreated,
+    decideVerdict,
+    parseTriggerError,
+    formatFailureReason,
+} = require('./wud-success-update.js');
 
 test('compareCreated: 时间前进判定为升级', () => {
     assert.strictEqual(
@@ -206,4 +211,110 @@ test('decideVerdict: 构建时间持平且 digest 未变 → null', () => {
         targetV: null,
     });
     assert.strictEqual(r.verdict, null);
+});
+
+// ─────────────────────────────────────────────────────────────
+// parseTriggerError & formatFailureReason：2026-11-29 qBittorrent 事故回归测试
+// ─────────────────────────────────────────────────────────────
+
+test('parseTriggerError: 识别 WUD 内核级 [DOWNGRADE_BLOCKED] 响应', () => {
+    const raw = JSON.stringify({
+        error: 'Trigger execution failed',
+        message:
+            'Error when running trigger (type=docker, name=local) ([DOWNGRADE_BLOCKED] Refusing to replace container s6qbittorrentnewer: pulled image is older)',
+    });
+    const r = parseTriggerError(500, raw, 'cid-123');
+    assert.strictEqual(r.downgradeBlocked, true);
+    assert.match(r.errMsg, /防降级门禁已拦截/);
+    assert.match(r.errMsg, /\[DOWNGRADE_BLOCKED\]/);
+});
+
+test('parseTriggerError: 普通 500 错误不误判为防降级拦截', () => {
+    const raw = JSON.stringify({
+        error: 'Trigger execution failed',
+        message: 'socket hang up',
+    });
+    const r = parseTriggerError(500, raw, 'cid-123');
+    assert.strictEqual(r.downgradeBlocked, false);
+    assert.match(r.errMsg, /HTTP 500 \(id=cid-123\): socket hang up/);
+});
+
+test('formatFailureReason: downgrade 保留真实降级原因且不误拼重试次数（11-29 事故回放）', () => {
+    const d = decideVerdict({
+        beforeCreated: '2026-11-27T16:36:11Z',
+        afterCreated: '2026-09-29T01:05:39Z',
+        beforeValue: 'sha256:eb3e25e43dfd',
+        afterValue: 'sha256:e4a4f31b0ed5',
+        beforeRepo: null,
+        afterRepo: null,
+        updateAvailable: true,
+        rebuilt: true,
+        targetV: 'sha256:3a12a10e621a',
+    });
+    const reason = formatFailureReason({
+        verdict: d.verdict,
+        errMsg: d.errMsg,
+        beforeCreated: '2026-11-27T16:36:11Z',
+        afterCreated: '2026-09-29T01:05:39Z',
+        beforeValue: 'sha256:eb3e25e43dfd',
+        afterValue: 'sha256:e4a4f31b0ed5',
+        id: 'old-cid',
+        afterId: 'new-cid',
+        deadlineMin: 35,
+        attempts: 1,
+    });
+    assert.match(reason, /检测到降级/);
+    assert.doesNotMatch(reason, /更新超时/);
+    assert.doesNotMatch(reason, /已自动重试/);
+});
+
+test('formatFailureReason: downgrade_blocked 原样保留拦截原因且不拼重试后缀', () => {
+    const reason = formatFailureReason({
+        verdict: 'downgrade_blocked',
+        errMsg: '防降级门禁已拦截更新，运行中的原容器未受影响：[DOWNGRADE_BLOCKED] ...',
+        deadlineMin: 35,
+        attempts: 1,
+    });
+    assert.match(reason, /防降级门禁已拦截/);
+    assert.doesNotMatch(reason, /更新超时/);
+    assert.doesNotMatch(reason, /已自动重试/);
+});
+
+test('formatFailureReason: 真正重试 3 次超时的场景才拼接重试后缀', () => {
+    const reason = formatFailureReason({
+        verdict: null,
+        errMsg: null,
+        beforeValue: 'sha256:aaaa',
+        afterValue: 'sha256:aaaa',
+        id: 'cid-1',
+        afterId: 'cid-1',
+        deadlineMin: 35,
+        attempts: 3,
+    });
+    assert.match(reason, /更新超时/);
+    assert.match(reason, /已自动重试 3 次，均失败/);
+});
+
+test('formatFailureReason: pending 单轮不拼重试后缀，多轮才拼', () => {
+    const r1 = formatFailureReason({
+        verdict: 'pending',
+        errMsg: null,
+        beforeCreated: null,
+        afterCreated: null,
+        deadlineMin: 35,
+        attempts: 1,
+    });
+    assert.match(r1, /待确认/);
+    assert.doesNotMatch(r1, /已自动重试/);
+
+    const r3 = formatFailureReason({
+        verdict: 'pending',
+        errMsg: null,
+        beforeCreated: null,
+        afterCreated: null,
+        deadlineMin: 35,
+        attempts: 3,
+    });
+    assert.match(r3, /待确认/);
+    assert.match(r3, /已自动重试 3 次，均失败/);
 });

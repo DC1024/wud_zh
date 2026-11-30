@@ -59,6 +59,98 @@ export function getPullRetryAfterMs(error: unknown): number | undefined {
     return unit === 'ms' ? value : value * 1000;
 }
 
+export const DOWNGRADE_BLOCKED_PREFIX = '[DOWNGRADE_BLOCKED]';
+
+// Ignore zero / reproducible-build epoch timestamps (e.g. 0001-01-01 or 1970-01-01)
+const MIN_VALID_IMAGE_CREATED_MS = Date.UTC(1971, 0, 1);
+
+// 60s tolerance to avoid false positives from minor multi-arch rebuild clock skew
+const DOWNGRADE_TOLERANCE_MS = 60_000;
+
+export interface DowngradeCheckResult {
+    downgrade: boolean;
+    oldCreated?: string;
+    newCreated?: string;
+    reason?: string;
+}
+
+/**
+ * Compare current vs pulled image creation timestamps to detect unexpected downgrades
+ * (e.g. a registry mirror returning a stale cached manifest on rate-limit fallback).
+ */
+export function checkImageDowngrade(
+    oldImageSpec?: Dockerode.ImageInspectInfo,
+    newImageSpec?: Dockerode.ImageInspectInfo,
+): DowngradeCheckResult {
+    const oldCreated = oldImageSpec?.Created;
+    const newCreated = newImageSpec?.Created;
+    if (!oldCreated || !newCreated) {
+        return { downgrade: false, oldCreated, newCreated };
+    }
+    const oldMs = Date.parse(oldCreated);
+    const newMs = Date.parse(newCreated);
+    if (
+        Number.isNaN(oldMs) ||
+        Number.isNaN(newMs) ||
+        oldMs < MIN_VALID_IMAGE_CREATED_MS ||
+        newMs < MIN_VALID_IMAGE_CREATED_MS
+    ) {
+        return { downgrade: false, oldCreated, newCreated };
+    }
+    if (oldMs - newMs > DOWNGRADE_TOLERANCE_MS) {
+        return {
+            downgrade: true,
+            oldCreated,
+            newCreated,
+            reason: `pulled image (created ${newCreated}) is older than current image (created ${oldCreated})`,
+        };
+    }
+    return { downgrade: false, oldCreated, newCreated };
+}
+
+/**
+ * Normalize an image reference for canonical tag comparison by stripping
+ * optional default Docker Hub registry / library prefixes.
+ */
+export function normalizeImageRef(ref?: string): string {
+    if (!ref) {
+        return '';
+    }
+    let normalized = ref.trim();
+    if (normalized.startsWith('docker.io/')) {
+        normalized = normalized.slice('docker.io/'.length);
+    } else if (normalized.startsWith('registry-1.docker.io/')) {
+        normalized = normalized.slice('registry-1.docker.io/'.length);
+    }
+    if (normalized.startsWith('library/')) {
+        normalized = normalized.slice('library/'.length);
+    }
+    return normalized;
+}
+
+/**
+ * Split a tagged image reference (`repo:tag`) into `{ repo, tag }`.
+ * Returns undefined for digest references or untagged references.
+ */
+export function splitRepoTag(
+    ref?: string,
+): { repo: string; tag: string } | undefined {
+    if (!ref || ref.includes('@')) {
+        return undefined;
+    }
+    const lastSlash = ref.lastIndexOf('/');
+    const lastColon = ref.lastIndexOf(':');
+    if (lastColon <= lastSlash) {
+        return undefined;
+    }
+    const repo = ref.substring(0, lastColon);
+    const tag = ref.substring(lastColon + 1);
+    if (!repo || !tag) {
+        return undefined;
+    }
+    return { repo, tag };
+}
+
 /**
  * Check if two command / entrypoint definitions are equivalent.
  */
@@ -492,6 +584,7 @@ export interface DockerConfiguration extends TriggerConfiguration {
     dryrun?: boolean;
     autoremovetimeout?: number;
     multinetworkfallback?: boolean;
+    preventdowngrade?: boolean;
     selfupdate?: boolean;
     selfupdatetimeout?: number;
     hooks?: Hook[];
@@ -541,6 +634,7 @@ class Docker extends Trigger {
             dryrun: this.joi.boolean().default(false),
             autoremovetimeout: this.joi.number().default(10_000),
             multinetworkfallback: this.joi.boolean().default(true),
+            preventdowngrade: this.joi.boolean().default(true),
             selfupdate: this.joi.boolean().default(false),
             selfupdatetimeout: this.joi.number().default(120_000),
             hooks: this.joi.array().items(hookSchema).optional(),
@@ -1646,6 +1740,46 @@ class Docker extends Trigger {
     }
 
     /**
+     * Best-effort restore of a mutable tag (e.g. `:latest`) back to the currently
+     * running image after a downgrade pull has been blocked, so the stale pulled
+     * image does not hijack the local tag reference.
+     */
+    async restorePreviousImageTag(
+        dockerApi: Dockerode,
+        oldImageSpec: Dockerode.ImageInspectInfo | undefined,
+        newImage: string,
+        logContainer: Logger,
+    ): Promise<void> {
+        if (!oldImageSpec?.Id || !Array.isArray(oldImageSpec.RepoTags)) {
+            return;
+        }
+        const targetNorm = normalizeImageRef(newImage);
+        const matchedRepoTag = oldImageSpec.RepoTags.find(
+            (repoTag) => normalizeImageRef(repoTag) === targetNorm,
+        );
+        if (!matchedRepoTag) {
+            return;
+        }
+        const parsed = splitRepoTag(matchedRepoTag);
+        if (!parsed) {
+            return;
+        }
+        try {
+            const oldImage = await dockerApi.getImage(oldImageSpec.Id);
+            if (oldImage && typeof oldImage.tag === 'function') {
+                await oldImage.tag({ repo: parsed.repo, tag: parsed.tag });
+                logContainer.info(
+                    `Restored tag ${matchedRepoTag} back to current image ${oldImageSpec.Id}`,
+                );
+            }
+        } catch (e: any) {
+            logContainer.warn(
+                `Failed to restore tag ${matchedRepoTag} to ${oldImageSpec.Id} (${e.message})`,
+            );
+        }
+    }
+
+    /**
      * Check whether a container has a resolvable new tag or digest to update to.
      */
     hasResolvableUpdate(container: Container): boolean {
@@ -1829,6 +1963,29 @@ class Docker extends Trigger {
                 `Container ${container.name} is already running the latest image (${newImageSpec.Id}) => skip trigger`,
             );
             return undefined;
+        }
+
+        // Downgrade prevention guard: verify pulled image is not older than the running one
+        // before stopping/removing the current container.
+        if (this.configuration.preventdowngrade !== false) {
+            const downgradeCheck = checkImageDowngrade(
+                oldImageSpec,
+                newImageSpec,
+            );
+            if (downgradeCheck.downgrade) {
+                await this.restorePreviousImageTag(
+                    dockerApi,
+                    oldImageSpec,
+                    newImage,
+                    logContainer,
+                );
+                const msg =
+                    `${DOWNGRADE_BLOCKED_PREFIX} Refusing to replace container ${container.name}: ` +
+                    `${downgradeCheck.reason} ` +
+                    `(current=${oldImageSpec?.Id ?? 'unknown'}, pulled=${newImageSpec?.Id ?? 'unknown'})`;
+                logContainer.warn(msg);
+                throw new Error(msg);
+            }
         }
 
         // Clone current container spec

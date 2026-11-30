@@ -80,14 +80,14 @@ jobs:
           tags: |
             type=raw,value=latest
             type=sha,prefix=sha-,format=short
-            type=raw,value=ops-0.4.1
+            type=raw,value=ops-0.4.2
 
       - name: Resolve WUD version
         id: ver
         run: |
           # 显示版本号改为项目名-beta1.x（不再从 app/package.json 派生，避免与上游 semver 混淆）
-          # 有实质更新时最后一位 +0.1（1.0 -> 1.1 ...）；本次为阿里云匿名 Bearer 支持
-          echo "value=wud_zh-beta1.5" >> "$GITHUB_OUTPUT"
+          # 有实质更新时最后一位 +0.1（1.0 -> 1.1 ...）；本次为内核级防降级前置门禁 + ops 0.4.2
+          echo "value=wud_zh-beta1.6" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6

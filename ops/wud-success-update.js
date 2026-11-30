@@ -406,6 +406,86 @@ function decideVerdict(o) {
   return { verdict: null };
 }
 
+// 解析 POST /api/containers/:id/triggers/docker/local 的非 2xx 响应，
+// 优先识别 WUD 内核级防降级门禁返回的 [DOWNGRADE_BLOCKED]。
+function parseTriggerError(status, rawBody, postId) {
+  let detail = '';
+  if (rawBody) {
+    try {
+      const parsed = JSON.parse(rawBody);
+      detail = String(parsed.message || parsed.error || '').trim();
+    } catch (e) {
+      detail = String(rawBody).trim();
+    }
+  }
+  if (detail.includes('[DOWNGRADE_BLOCKED]')) {
+    return {
+      downgradeBlocked: true,
+      errMsg:
+        '防降级门禁已拦截更新，运行中的原容器未受影响：' + detail,
+    };
+  }
+  return {
+    downgradeBlocked: false,
+    errMsg:
+      'HTTP ' +
+      status +
+      ' (id=' +
+      postId +
+      ')' +
+      (detail ? ': ' + detail : ''),
+  };
+}
+
+// 统一收敛失败/中止文案，避免降级（含前置拦截）被覆写成「更新超时」或误拼重试次数。
+function formatFailureReason(o) {
+  const {
+    verdict,
+    errMsg,
+    beforeCreated,
+    afterCreated,
+    beforeValue,
+    afterValue,
+    id,
+    afterId,
+    deadlineMin,
+    attempts,
+  } = o;
+
+  if (verdict === 'downgrade_blocked' || verdict === 'downgrade') {
+    return errMsg || '检测到镜像降级，已中止更新';
+  }
+
+  let base = errMsg;
+  if (!base) {
+    if (verdict === 'pending') {
+      base =
+        '待确认：' +
+        deadlineMin +
+        ' 分钟内只观察到镜像 digest 变化，无法确认是升级；更新前 ' +
+        beforeCreated +
+        '，最后观测 ' +
+        afterCreated +
+        '。未计为成功，请人工核对。';
+    } else {
+      base =
+        '更新超时（' +
+        deadlineMin +
+        ' 分钟内未观察到镜像被替换；更新前本机 ' +
+        short(beforeValue) +
+        '，最后一次观测 ' +
+        short(afterValue) +
+        (afterId !== id ? '，容器已重建' : '，容器未重建') +
+        '）';
+    }
+  }
+
+  if (attempts > 1) {
+    return base + '（已自动重试 ' + attempts + ' 次，均失败）';
+  }
+  return base;
+}
+
 async function main() {
   const c = JSON.parse(process.env.container_json || '{}');
   const id = c.id;
@@ -500,7 +580,9 @@ async function main() {
   }
 
   if (!skip) {
+    let attempts = 0;
     for (let attempt = 1; attempt <= UPDATE_RETRIES && !updated; attempt++) {
+      attempts = attempt;
       errMsg = null;
       verdict = null; // 每轮重试重新判定，避免上一轮的 pending 残留
       if (attempt > 1) {
@@ -532,18 +614,37 @@ async function main() {
         '/api/containers/' + postId + '/triggers/docker/local',
         { method: 'POST' },
       );
-      if (!r.ok && id && id !== postId) {
-        console.log(
-          '[post] 用解析到的 id 触发失败（HTTP ' +
-            r.status +
-            '），回退用触发时的 id 再试',
-        );
-        r = await api('/api/containers/' + id + '/triggers/docker/local', {
-          method: 'POST',
-        });
+      let triggerErr = null;
+      if (!r.ok) {
+        const rawBody = await r.text().catch(() => '');
+        triggerErr = parseTriggerError(r.status, rawBody, postId);
+        if (!triggerErr.downgradeBlocked && id && id !== postId) {
+          console.log(
+            '[post] 用解析到的 id 触发失败（HTTP ' +
+              r.status +
+              '），回退用触发时的 id 再试',
+          );
+          r = await api('/api/containers/' + id + '/triggers/docker/local', {
+            method: 'POST',
+          });
+          if (!r.ok) {
+            const rawBody2 = await r.text().catch(() => '');
+            triggerErr = parseTriggerError(r.status, rawBody2, id);
+          } else {
+            triggerErr = null;
+          }
+        }
       }
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' (id=' + postId + ')');
+      if (triggerErr) {
+        if (triggerErr.downgradeBlocked) {
+          verdict = 'downgrade_blocked';
+          errMsg = triggerErr.errMsg;
+        } else {
+          throw new Error(triggerErr.errMsg);
+        }
+      }
 
+      if (verdict !== 'downgrade_blocked') {
       const deadline = Date.now() + DEADLINE_MS;
       let miss = 0;
       let rounds = 0; // 已看到容器行（非 miss）的轮询轮数
@@ -670,24 +771,20 @@ async function main() {
         updated = true;
       }
       if (!updated) {
-        errMsg =
-          verdict === 'pending'
-            ? '待确认：' +
-              DEADLINE_MS / 60000 +
-              ' 分钟内只观察到镜像 digest 变化，无法确认是升级；更新前 ' +
-              beforeCreated +
-              '，最后观测 ' +
-              afterCreated +
-              '。未计为成功，请人工核对。'
-            : '更新超时（' +
-              DEADLINE_MS / 60000 +
-              ' 分钟内未观察到镜像被替换；更新前本机 ' +
-              short(beforeValue) +
-              '，最后一次观测 ' +
-              short(afterValue) +
-              (afterId !== id ? '，容器已重建' : '，容器未重建') +
-              '）';
+        errMsg = formatFailureReason({
+          verdict,
+          errMsg,
+          beforeCreated,
+          afterCreated,
+          beforeValue,
+          afterValue,
+          id,
+          afterId,
+          deadlineMin: DEADLINE_MS / 60000,
+          attempts: 1,
+        });
       }
+      } // end if (verdict !== 'downgrade_blocked')
       } catch (e) {
         errMsg = '更新调用失败: ' + e.message;
       }
@@ -702,9 +799,13 @@ async function main() {
           ' 次尝试成功';
         break;
       }
-      // 降级是确定性结论，重试只会再拉回同一个旧镜像，直接终止
-      if (verdict === 'downgrade') {
-        console.log('[abort] 判定降级，跳过剩余重试');
+      // 降级（含前置拦截）是确定性结论，重试只会再拉回同一个旧镜像，直接终止
+      if (verdict === 'downgrade' || verdict === 'downgrade_blocked') {
+        console.log(
+          verdict === 'downgrade_blocked'
+            ? '[abort] 内核防降级门禁已拦截，跳过剩余重试'
+            : '[abort] 判定降级，跳过剩余重试',
+        );
         break;
       }
       if (attempt < UPDATE_RETRIES) {
@@ -731,7 +832,18 @@ async function main() {
       }
     }
     if (!updated && errMsg) {
-      errMsg = errMsg + '（已自动重试 ' + UPDATE_RETRIES + ' 次，均失败）';
+      errMsg = formatFailureReason({
+        verdict,
+        errMsg,
+        beforeCreated,
+        afterCreated,
+        beforeValue,
+        afterValue,
+        id,
+        afterId,
+        deadlineMin: DEADLINE_MS / 60000,
+        attempts,
+      });
     }
   } else {
     updated = true;
@@ -752,11 +864,13 @@ async function main() {
 
   const subject = ok
     ? '容器更新成功: ' + name
-    : verdict === 'downgrade'
-      ? '容器更新被判定为降级: ' + name
-      : verdict === 'pending'
-        ? '容器更新待确认: ' + name
-        : '容器更新失败: ' + name;
+    : verdict === 'downgrade_blocked'
+      ? '容器更新已拦截(防降级): ' + name
+      : verdict === 'downgrade'
+        ? '容器更新被判定为降级: ' + name
+        : verdict === 'pending'
+          ? '容器更新待确认: ' + name
+          : '容器更新失败: ' + name;
   const body = ok
     ? [
         '容器 ' + name + ' 已成功更新。',
@@ -770,7 +884,9 @@ async function main() {
         '时间: ' + fmtTime(),
       ].join('\n')
     : [
-        '容器 ' + name + ' 更新未成功。',
+        verdict === 'downgrade_blocked'
+          ? '容器 ' + name + ' 更新已被防降级门禁拦截，运行中的旧容器未被替换。'
+          : '容器 ' + name + ' 更新未成功。',
         '镜像: ' + imageLabel,
         '本机: ' + short(beforeValue) + ' -> ' + short(afterValue),
         '构建时间: ' + (beforeCreated || '?') + ' -> ' + (afterCreated || '?'),
@@ -792,4 +908,9 @@ if (require.main === module) {
   });
 }
 
-module.exports = { compareCreated, decideVerdict };
+module.exports = {
+  compareCreated,
+  decideVerdict,
+  parseTriggerError,
+  formatFailureReason,
+};
