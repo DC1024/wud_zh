@@ -75,6 +75,7 @@ export default {
     actions: "操作",
     count: "{n} 个容器",
     copyToClipboard: "复制到剪贴板",
+    copyTooltip: "点击复制",
     candidateUpdateHint: "{kind} 更新 \u2013 点击复制",
     filterByStack: "按此堆栈筛选",
     snoozed: "已暂缓",

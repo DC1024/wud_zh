@@ -470,10 +470,13 @@ export default defineComponent({
     },
 
     newVersionTooltip(): string {
-      const copyLabel = this.$t("containers.copyToClipboard");
       const formatted = this.formattedNewVersion;
-      // Upstream surfaces why the version is worth copying (same version rebuilt
-      // from a new upstream digest). Keep the hint, but localized.
+      const copyLabel = this.$t("containers.copyTooltip");
+      if (!formatted.tooltip) {
+        return this.$t("containers.copyToClipboard");
+      }
+      // version.ts builds the rebuild hint as an English literal; rebuild it here
+      // so zh-CN does not leak English, while en stays byte-identical to upstream.
       if (formatted.isRebuild) {
         const rebuildLabel = this.$t("containers.sameVersionRebuilt");
         const tooltip = formatted.fullDigest
@@ -481,7 +484,7 @@ export default defineComponent({
           : rebuildLabel;
         return `${tooltip} \u2014 ${copyLabel}`;
       }
-      return copyLabel;
+      return `${formatted.tooltip} \u2014 ${copyLabel}`;
     },
 
     newVersionClass() {

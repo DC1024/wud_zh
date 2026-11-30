@@ -76,6 +76,9 @@ export default {
     actions: "Actions",
     count: "{n} containers",
     copyToClipboard: "Copy to clipboard",
+    // Suffix of the new-version tooltip; upstream hardcodes "click to copy" here
+    // and ui-e2e asserts on it verbatim, so the en value must stay identical.
+    copyTooltip: "click to copy",
     candidateUpdateHint: "{kind} update \u2013 copy to clipboard",
     filterByStack: "Filter by this stack",
     snoozed: "Snoozed",
