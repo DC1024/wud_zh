@@ -1181,21 +1181,30 @@ export default defineComponent({
 
     getNewVersionTooltip(container: VersionContainerLike): string {
       const formatted = this.getFormattedNewVersion(container);
-      const copyLabel = this.$t("containers.copyToClipboard");
-      if (formatted.isRebuild) {
-        const rebuildLabel = this.$t("containers.sameVersionRebuilt");
-        return formatted.fullDigest
-          ? `${rebuildLabel} (${formatted.fullDigest}) — ${copyLabel}`
-          : `${rebuildLabel} — ${copyLabel}`;
-      }
+      // Upstream hardcodes "click to copy" here and ui-e2e asserts on it, so the
+      // suffix lives in its own key whose en value stays byte-identical.
+      const copyLabel = this.$t("containers.copyTooltip");
+      const fallback = this.$t("containers.copyToClipboard");
       if (formatted.isDigest) {
-        const value = formatted.fullDigest || formatted.secondary || "";
-        return value ? `${value} — ${copyLabel}` : copyLabel;
+        if (formatted.isRebuild) {
+          const rebuildLabel = this.$t("containers.sameVersionRebuilt");
+          return formatted.fullDigest
+            ? `${rebuildLabel} (${formatted.fullDigest}) — ${copyLabel}`
+            : `${rebuildLabel} — ${copyLabel}`;
+        }
+        if (formatted.secondary) {
+          return formatted.fullDigest
+            ? `${formatted.primary} (${formatted.fullDigest}) — ${copyLabel}`
+            : `${formatted.primary} — ${copyLabel}`;
+        }
+        return formatted.fullDigest
+          ? `${formatted.fullDigest} — ${copyLabel}`
+          : fallback;
       }
       if (formatted.versionTooltip) {
         return `${formatted.versionTooltip} — ${copyLabel}`;
       }
-      return copyLabel;
+      return fallback;
     },
 
     getSnoozedVersion(container: VersionContainerLike): FormattedSnoozedVersion {
