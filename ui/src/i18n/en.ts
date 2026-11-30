@@ -156,6 +156,31 @@ export default {
     sourceCodeLower: "Source code",
     source: "Source",
     viewReleaseNotes: "View release notes for {version}",
+    // Upstream 9.10.1: locally built images that track an upstream image must be
+    // rebuilt, not pulled. Values kept verbatim from the upstream templates.
+    sameVersionRebuilt: "Same version rebuilt",
+    versionWithValue: "Version: {version}",
+    rebuildTitle: "Rebuild container",
+    rebuild: "Rebuild",
+    rebuildNow: "Rebuild now",
+    rebuildFromUpstream: "Rebuild from the new upstream version",
+    overrideCooldownAndRebuild: "Override cooldown and rebuild",
+    overrideCooldownAmpRebuild: "Override cooldown & rebuild",
+    // Upstream 9.10.1 batch update (selection bar + dialog)
+    selectedCount: "{n} selected",
+    updateSelected: "Update selected",
+    addStacksHint:
+      "Also select the other {n} updatable container(s) of the same stack(s)",
+    addRestOf: "Add rest of stack{s}",
+    clearSelection: "Clear",
+    batchTitle: "Update {n} container{s}",
+    batchStackHint:
+      "Containers in the same stack are handed to the trigger together, so a compose stack is rewritten and recreated only once.",
+    batchNoCommandTrigger:
+      "No command trigger is configured for all the selected containers. Some of them run a locally built image that tracks an upstream image, so pull-based triggers (docker, dockercompose, nomad) are excluded: configure a command trigger that runs your build, or deselect those containers.",
+    batchNoUpdateTrigger:
+      "No update trigger (docker, dockercompose, command, nomad) is configured for all the selected containers. Select containers that share a trigger, or update them one by one.",
+    batchUpdateOk: "Update triggered successfully for {n} container{s}",
   },
   home: {
     brand: "What's Up Docker?",
@@ -241,6 +266,17 @@ export default {
     digest: "Digest",
     kind: "Update kind",
     none: "No update available",
+    rebuildRequiredTitle: "Rebuild required",
+    rebuildRequiredText:
+      "This container runs a locally built image tracking upstream {name}:{tag}. Rebuild it from {name}:{target} to apply the update; pulling the upstream image would drop the local build.",
+    rebuildUpstreamPrefix:
+      "This container runs a locally built image that tracks the upstream image",
+    rebuildUpstreamMiddle:
+      ". It cannot be updated by pulling: rebuild it from",
+    rebuildUpstreamSuffix:
+      ". Pull-based triggers (docker, dockercompose, nomad) are not offered here.",
+    noCommandTriggerForRebuild:
+      "No command trigger is configured for this container. Rebuild the image from {target} yourself, or configure a command trigger that runs your build.",
   },
   common: {
     copied: "{kind} copied to clipboard",
@@ -536,6 +572,19 @@ export default {
     copyFailed: "Unable to copy to clipboard",
     tokenRevoked: "Token {name} revoked",
     tokenRevokeError: "Failed to revoke token",
+    alsoRevokeTokens: "Also revoke all my API tokens",
+    passwordSignsOutSessions:
+      "Updating your password automatically signs out all other active sessions.",
+    activeSessions: "Active Sessions",
+    activeSessionsHint:
+      "Sign out of all other browsers and devices while keeping your current session active.",
+    signOutOtherSessions: "Sign Out Other Sessions",
+    signOutOtherSessionsConfirm:
+      "Are you sure you want to sign out all other active sessions? Your current browser session will remain signed in.",
+    signOutOthers: "Sign Out Others",
+    sessionsRevoked: "Signed out {n} other session{s}",
+    sessionsRevokedAll: "All other sessions signed out",
+    sessionsRevokeError: "Failed to sign out other sessions",
   },
   users: {
     title: "User Management",
@@ -576,6 +625,17 @@ export default {
     updateError: "Failed to update user",
     deleted: "{name} deleted successfully",
     deleteError: "Failed to delete user",
+    revokeTokensTooltip: "Revoke all API tokens",
+    revokeAllTokens: "Revoke all API tokens for this user",
+    revokeTokensTitle: "Revoke API Tokens",
+    revokeTokensConfirmPrefix:
+      "Are you sure you want to revoke all API tokens for user ",
+    revokeTokensConfirmSuffix:
+      "? Any integrations using their tokens will immediately lose access.",
+    revokeAll: "Revoke All",
+    tokensRevoked: "Revoked {n} API token{s} for {name}",
+    noTokensToRevoke: "No active API tokens to revoke for {name}",
+    tokensRevokeError: "Failed to revoke user API tokens",
   },
   auth: {
     title: "Authentications",

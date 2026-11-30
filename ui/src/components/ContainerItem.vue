@@ -63,7 +63,7 @@
           <span>
             :
             <v-chip label variant="outlined" color="info" disabled>
-              {{ container.image.tag.value }}
+              {{ currentVersion }}
             </v-chip>
           </span>
           <v-tooltip v-if="container.isOfficial" bottom>
@@ -81,6 +81,25 @@
             </template>
             <span class="text-caption">{{ $t('containers.officialDockerImage') }}</span>
           </v-tooltip>
+          <v-tooltip v-if="container.image.upstream" bottom>
+            <template v-slot:activator="{ props }">
+              <v-chip
+                label
+                variant="outlined"
+                color="info"
+                class="ml-1"
+                v-bind="props"
+              >
+                <v-icon start size="small">mdi-source-branch</v-icon>
+                <span v-if="smAndUp">Tracks {{ container.image.upstream.name }}</span>
+              </v-chip>
+            </template>
+            <span class="text-caption">
+              Locally built image tracking upstream
+              {{ container.image.upstream.name }}:{{ container.image.upstream.tag }}.
+              Updates require a rebuild.
+            </span>
+          </v-tooltip>
           <span v-if="smAndUp && container.updateAvailable" class="d-flex align-center" style="gap: 4px">
             <v-icon>mdi-arrow-right</v-icon>
             <v-tooltip bottom>
@@ -91,7 +110,10 @@
                   :color="newVersionClass"
                   v-bind="props"
                   @click="
-                    copyToClipboard('copy.containerNewVersion', newVersion);
+                    copyToClipboard(
+                      'copy.containerNewVersion',
+                      formattedNewVersion.copyValue,
+                    );
                     $event.stopImmediatePropagation();
                   "
                 >
@@ -99,7 +121,7 @@
                   <v-icon end size="small">mdi-clipboard-outline</v-icon>
                 </v-chip>
               </template>
-              <span class="text-caption">{{ $t('containers.copyToClipboard') }}</span>
+              <span class="text-caption">{{ newVersionTooltip }}</span>
             </v-tooltip>
           </span>
         </div>
@@ -162,6 +184,7 @@
                 :update-available="container.updateAvailable"
                 :is-cooling-down="container.isCoolingDown"
                 :cooling-down-until="container.coolingDownUntil"
+                :upstream="container.image.upstream"
                 :can-write="canWrite"
                 @override-cooldown="dialogUpdate = true"
               />
@@ -189,11 +212,33 @@
                   color="primary"
                   variant="flat"
                   class="mr-2"
-                  :title="container.isCoolingDown ? $t('containers.overrideCooldownAndUpdate') : $t('containers.updateTitle')"
+                  :title="
+                    container.isCoolingDown
+                      ? container.image.upstream
+                        ? $t('containers.overrideCooldownAndRebuild')
+                        : $t('containers.overrideCooldownAndUpdate')
+                      : container.image.upstream
+                        ? $t('containers.rebuildFromUpstream')
+                        : $t('containers.updateTitle')
+                  "
                   @click="dialogUpdate = true"
                 >
-                  {{ container.isCoolingDown ? $t('containers.updateNow') : $t('containers.update') }}
-                  <v-icon right>{{ container.isCoolingDown ? 'mdi-lightning-bolt' : 'mdi-package-down' }}</v-icon>
+                  {{
+                    container.isCoolingDown
+                      ? container.image.upstream
+                        ? $t('containers.rebuildNow')
+                        : $t('containers.updateNow')
+                      : container.image.upstream
+                        ? $t('containers.rebuild')
+                        : $t('containers.update')
+                  }}
+                  <v-icon right>{{
+                    container.isCoolingDown
+                      ? 'mdi-lightning-bolt'
+                      : container.image.upstream
+                        ? 'mdi-source-branch'
+                        : 'mdi-package-down'
+                  }}</v-icon>
                 </v-btn>
 
                 <v-btn
@@ -317,6 +362,12 @@ import { useDisplay } from "vuetify";
 import { getRegistryProviderIcon } from "@/services/registry";
 import { getUser } from "@/services/auth";
 import { copyToClipboard } from "@/services/clipboard";
+import {
+  formatCurrentVersion,
+  formatNewVersion,
+  FormattedNewVersion,
+  VersionFilters,
+} from "@/services/version";
 import ContainerDetail from "@/components/ContainerDetail.vue";
 import ContainerError from "@/components/ContainerError.vue";
 import ContainerImage from "@/components/ContainerImage.vue";
@@ -400,35 +451,37 @@ export default defineComponent({
       return icon;
     },
 
-    newVersion() {
-      let newVersion = "unknown";
-      if (
-        this.container.result?.created &&
-        this.container.image?.created !== this.container.result?.created
-      ) {
-        newVersion = (this as any).$filters?.dateTime
-          ? (this as any).$filters.dateTime(this.container.result.created)
-          : this.container.result.created;
+    currentVersion(): string {
+      return (
+        formatCurrentVersion(this.container).inlineLabel ||
+        this.container.image?.tag?.value ||
+        ""
+      );
+    },
+
+    formattedNewVersion(): FormattedNewVersion {
+      const filters =
+        (this as unknown as { $filters?: VersionFilters }).$filters || {};
+      return formatNewVersion(this.container, 15, filters);
+    },
+
+    newVersion(): string {
+      return this.formattedNewVersion.inlineLabel;
+    },
+
+    newVersionTooltip(): string {
+      const copyLabel = this.$t("containers.copyToClipboard");
+      const formatted = this.formattedNewVersion;
+      // Upstream surfaces why the version is worth copying (same version rebuilt
+      // from a new upstream digest). Keep the hint, but localized.
+      if (formatted.isRebuild) {
+        const rebuildLabel = this.$t("containers.sameVersionRebuilt");
+        const tooltip = formatted.fullDigest
+          ? `${rebuildLabel} (${formatted.fullDigest})`
+          : rebuildLabel;
+        return `${tooltip} \u2014 ${copyLabel}`;
       }
-      if (this.container.result?.tag) {
-        newVersion = this.container.result.tag;
-      }
-      if (this.container.updateKind?.remoteValue) {
-        newVersion = this.container.updateKind.remoteValue;
-      }
-      if (
-        this.container.updateKind?.kind === "digest" ||
-        (!this.container.result?.tag && this.container.result?.digest)
-      ) {
-        const digest =
-          this.container.updateKind?.remoteValue ||
-          this.container.result?.digest ||
-          newVersion;
-        newVersion = (this as any).$filters?.short
-          ? (this as any).$filters.short(digest, 15)
-          : digest.substring(0, 15);
-      }
-      return newVersion;
+      return copyLabel;
     },
 
     newVersionClass() {

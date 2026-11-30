@@ -22,10 +22,10 @@ Feature: WUD Container API Exposure
     Examples:
       | index | registry       | containerName            | registryUrl                                             | imageName                    | tag               | resultTag         | updateAvailable | testCase                     |
       # The local image is a synthetic tag pinned far below any published radarr
-      # release (`1.0.0.1-ls1`), so an update is always detected no matter which
-      # branch LinuxServer points `latest` at. Only the tag shape is asserted
-      # (apickli treats the expected value of "response body path ... should be"
-      # as a regular expression).
+      # release (`1.0.0.1-ls1`), while docker-compose.e2e.yml narrows the include
+      # filter to `^6\.0\.\d+\.\d+-ls\d+$`, so an update is always detected. Only
+      # the tag shape is asserted (apickli treats the expected value of
+      # "response body path ... should be" as a regular expression).
       | 1     | ghcr.private   | ghcr_radarr              | https://ghcr.io/v2                                      | linuxserver/radarr           | 1.0.0.1-ls1       | ^\d+\.\d+\.\d+\.\d+-ls\d+$ | true            | GHCR complex semver update   |
       | 3     | hub.public     | hub_alpine_latest        | https://registry-1.docker.io/v2                         | library/alpine               | latest            | latest            | false           | Hub latest tag no update     |
       # homeassistant/home-assistant follows a date-based scheme (2026.10.1 -> 2026.10.2 -> ...),
@@ -70,6 +70,7 @@ Feature: WUD Container API Exposure
     # while $.result.digest is the digest currently published for the nginx:latest tag and
     # changes on every nginx release. Assert its format instead of a frozen value.
     And response body path $.result.digest should be ^sha256:[0-9a-f]{64}$
+    And response body path $.result.digest should not be sha256:4aacdcf186934dcb02f642579314075910f1855590fd3039d8fa4c9f96e48315
     And response body path $.updateAvailable should be true
 
   # Test link functionality
@@ -80,7 +81,10 @@ Feature: WUD Container API Exposure
     Then response code should be 200
     And response body should be valid json
     And response body path $.link should be https://github.com/home-assistant/core/releases/tag/2021.6.1
+    # Same reasoning as above: the resolved release moves with upstream, so assert
+    # the link/digest shapes instead of freezing a version or a digest.
     And response body path $.result.link should be https://github\.com/home-assistant/core/releases/tag/\d{4}\.\d+\.\d+
+    And response body path $.result.digest should be ^sha256:[0-9a-f]{64}$
 
   # Test watch trigger functionality
   @ci-only
@@ -91,3 +95,36 @@ Feature: WUD Container API Exposure
     Then response code should be 200
     And response body should be valid json
     And response body path $.result.tag should be v16.1.0
+  # Batch trigger endpoint (run a trigger once for several containers)
+  Scenario: WUD must run a batch-capable trigger once for several containers
+    Given I GET /api/containers
+    And I store the value of body path $[2].id as containerId in scenario scope
+    And I set Content-Type header to application/json
+    And I set body to {"containers":["`containerId`"]}
+    When I POST to /api/containers/triggers/mock/example
+    Then response code should be 200
+    And response body should be valid json
+
+  Scenario: WUD must reject a batch trigger run without containers with 400
+    Given I set Content-Type header to application/json
+    And I set body to {"containers":[]}
+    When I POST to /api/containers/triggers/docker/e2e
+    Then response code should be 400
+    And response body should be valid json
+    And response body path $.error should be Bad Request
+
+  Scenario: WUD must reject a batch trigger run on an unknown trigger with 404
+    Given I set Content-Type header to application/json
+    And I set body to {"containers":["unknown"]}
+    When I POST to /api/containers/triggers/unknown/unknown
+    Then response code should be 404
+    And response body should be valid json
+    And response body path $.message should be Trigger not found
+
+  Scenario: WUD must reject a batch trigger run on a trigger without batch support with 400
+    Given I set Content-Type header to application/json
+    And I set body to {"containers":["unknown"]}
+    When I POST to /api/containers/triggers/mqtt/e2e
+    Then response code should be 400
+    And response body should be valid json
+    And response body path $.message should be Trigger mqtt.e2e does not support batch execution

@@ -121,8 +121,21 @@
                 variant="outlined"
                 density="comfortable"
                 :rules="[rules.required, rules.matchesNew]"
-                class="mb-3"
+                class="mb-2"
               ></v-text-field>
+
+              <v-checkbox
+                v-model="revokeTokensOnPasswordChange"
+                :label="$t('profile.alsoRevokeTokens')"
+                color="warning"
+                density="compact"
+                hide-details
+                class="mb-2"
+              ></v-checkbox>
+
+              <div class="text-caption text-medium-emphasis mb-3">
+                {{ $t('profile.passwordSignsOutSessions') }}
+              </div>
 
               <v-btn
                 color="primary"
@@ -135,6 +148,30 @@
                 {{ $t('profile.updatePassword') }}
               </v-btn>
             </v-form>
+          </v-card-text>
+        </v-card>
+
+        <!-- Active Sessions (Local & OIDC users) -->
+        <v-card class="border mb-4" elevation="0" rounded="lg">
+          <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center">
+            <v-icon icon="mdi-devices" class="mr-2 text-primary"></v-icon>
+            {{ $t('profile.activeSessions') }}
+          </v-card-title>
+          <v-divider></v-divider>
+          <v-card-text>
+            <div class="text-body-2 text-medium-emphasis mb-3">
+              {{ $t('profile.activeSessionsHint') }}
+            </div>
+            <v-btn
+              color="warning"
+              variant="tonal"
+              prepend-icon="mdi-logout-variant"
+              class="text-none font-weight-bold"
+              :loading="revokeSessionsLoading"
+              @click="revokeSessionsDialog = true"
+            >
+              {{ $t('profile.signOutOtherSessions') }}
+            </v-btn>
           </v-card-text>
         </v-card>
       </v-col>
@@ -359,6 +396,31 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <!-- Sign Out Other Sessions Confirmation Dialog -->
+    <v-dialog v-model="revokeSessionsDialog" max-width="420">
+      <v-card rounded="lg" class="pa-2">
+        <v-card-title class="text-warning d-flex align-center">
+          <v-icon icon="mdi-logout-variant" class="mr-2 text-warning"></v-icon>
+          {{ $t('profile.signOutOtherSessions') }}
+        </v-card-title>
+        <v-card-text>
+          {{ $t('profile.signOutOtherSessionsConfirm') }}
+        </v-card-text>
+        <v-card-actions class="px-4 pb-3">
+          <v-spacer></v-spacer>
+          <v-btn variant="text" @click="revokeSessionsDialog = false">{{ $t('containers.cancel') }}</v-btn>
+          <v-btn
+            color="warning"
+            variant="flat"
+            :loading="revokeSessionsLoading"
+            @click="submitRevokeOtherSessions"
+          >
+            {{ $t('profile.signOutOthers') }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
@@ -370,6 +432,7 @@ import {
   getProfile,
   updatePreferences,
   updatePassword,
+  revokeOtherSessions,
   listTokens,
   createToken,
   deleteToken,
@@ -398,6 +461,11 @@ export default defineComponent({
     const currentPassword = ref('');
     const newPassword = ref('');
     const confirmPassword = ref('');
+    const revokeTokensOnPasswordChange = ref(false);
+
+    // Active sessions management
+    const revokeSessionsDialog = ref(false);
+    const revokeSessionsLoading = ref(false);
 
     // Token creation & management
     const createTokenDialog = ref(false);
@@ -503,15 +571,45 @@ export default defineComponent({
       if (!currentPassword.value || !newPassword.value) return;
       passwordLoading.value = true;
       try {
-        await updatePassword(currentPassword.value, newPassword.value);
+        const shouldRevokeTokens = revokeTokensOnPasswordChange.value;
+        if (shouldRevokeTokens) {
+          await updatePassword(currentPassword.value, newPassword.value, {
+            revokeTokens: true,
+          });
+          tokens.value = await listTokens();
+        } else {
+          await updatePassword(currentPassword.value, newPassword.value);
+        }
         notify(t('profile.passwordUpdated'), 'success');
         currentPassword.value = '';
         newPassword.value = '';
         confirmPassword.value = '';
+        revokeTokensOnPasswordChange.value = false;
       } catch (e: any) {
         notify(e.message || t('profile.passwordUpdateError'), 'error');
       } finally {
         passwordLoading.value = false;
+      }
+    };
+
+    const submitRevokeOtherSessions = async () => {
+      revokeSessionsLoading.value = true;
+      try {
+        const result = await revokeOtherSessions();
+        revokeSessionsDialog.value = false;
+        notify(
+          result.revokedCount > 0
+            ? t('profile.sessionsRevoked', {
+                n: result.revokedCount,
+                s: result.revokedCount > 1 ? 's' : '',
+              })
+            : t('profile.sessionsRevokedAll'),
+          'success',
+        );
+      } catch (e: any) {
+        notify(e.message || t('profile.sessionsRevokeError'), 'error');
+      } finally {
+        revokeSessionsLoading.value = false;
       }
     };
 
@@ -600,6 +698,9 @@ export default defineComponent({
       currentPassword,
       newPassword,
       confirmPassword,
+      revokeTokensOnPasswordChange,
+      revokeSessionsDialog,
+      revokeSessionsLoading,
       createTokenDialog,
       tokenValid,
       tokenActionLoading,
@@ -616,6 +717,7 @@ export default defineComponent({
       loadProfileData,
       onThemeChange,
       submitPasswordChange,
+      submitRevokeOtherSessions,
       openCreateTokenDialog,
       submitCreateToken,
       copyTokenToClipboard,

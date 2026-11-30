@@ -4,6 +4,7 @@ import Trigger, { TriggerConfiguration, RollbackReport } from '../Trigger';
 import * as event from '../../../event';
 import { getState } from '../../../registry';
 import { Container, ContainerImage, fullName } from '../../../model/container';
+import { getUpstreamRefusalReason } from '../upstream';
 import { Docker as DockerWatcher } from '../../../watchers/providers/docker/Docker';
 import Registry from '../../../registries/Registry';
 import { Logger } from 'pino';
@@ -210,6 +211,109 @@ export function reconcileEntrypoint(
         return normalizeCommand(newImageEntrypoint);
     }
     return normalizeCommand(containerEntrypoint);
+}
+
+/**
+ * Check if a healthcheck field value represents an unset/zero value in Docker inspect payloads.
+ */
+function isUnsetHealthcheckValue(value: unknown): boolean {
+    return (
+        value === undefined ||
+        value === null ||
+        value === 0 ||
+        (Array.isArray(value) && value.length === 0)
+    );
+}
+
+/**
+ * Check if two values of a healthcheck field are equivalent.
+ */
+export function areHealthcheckValuesEqual(a: unknown, b: unknown): boolean {
+    if (isUnsetHealthcheckValue(a) && isUnsetHealthcheckValue(b)) {
+        return true;
+    }
+    if (Array.isArray(a) && Array.isArray(b)) {
+        return (
+            a.length === b.length &&
+            a.every((value, index) => value === b[index])
+        );
+    }
+    return a === b;
+}
+
+/**
+ * Check if a healthcheck Test command explicitly disables healthchecks (`['NONE']`).
+ */
+function isDisabledHealthcheckTest(test: unknown): boolean {
+    return (
+        Array.isArray(test) &&
+        test.length === 1 &&
+        typeof test[0] === 'string' &&
+        test[0].toUpperCase() === 'NONE'
+    );
+}
+
+/**
+ * Reconcile container Healthcheck against old and new image Healthcheck.
+ * Docker copies the image HEALTHCHECK into the container, field by field,
+ * wherever the user did not set a value. User overrides (fields added or
+ * changed in container compared to old image) are overlaid on top of new
+ * image default fields.
+ */
+export function reconcileHealthcheck(
+    containerHealthcheck?: Dockerode.HealthConfig | null,
+    oldImageHealthcheck?: Dockerode.HealthConfig | null,
+    newImageHealthcheck?: Dockerode.HealthConfig | null,
+): Dockerode.HealthConfig | undefined {
+    const oldHealthcheck: Record<string, unknown> = {
+        ...oldImageHealthcheck,
+    };
+
+    const userOverrides: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(containerHealthcheck || {})) {
+        if (isUnsetHealthcheckValue(value)) {
+            continue;
+        }
+        const oldValue = Object.prototype.hasOwnProperty.call(
+            oldHealthcheck,
+            field,
+        )
+            ? oldHealthcheck[field]
+            : undefined;
+        if (!areHealthcheckValuesEqual(value, oldValue)) {
+            userOverrides[field] = Array.isArray(value) ? [...value] : value;
+        }
+    }
+
+    if (isDisabledHealthcheckTest(userOverrides.Test)) {
+        return { Test: ['NONE'] };
+    }
+
+    const baseHealthcheck: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(newImageHealthcheck || {})) {
+        if (isUnsetHealthcheckValue(value)) {
+            continue;
+        }
+        baseHealthcheck[field] = Array.isArray(value) ? [...value] : value;
+    }
+
+    const reconciledHealthcheck: Dockerode.HealthConfig = {
+        ...baseHealthcheck,
+        ...userOverrides,
+    };
+
+    if (
+        !Array.isArray(reconciledHealthcheck.Test) ||
+        reconciledHealthcheck.Test.length === 0
+    ) {
+        return undefined;
+    }
+
+    if (isDisabledHealthcheckTest(reconciledHealthcheck.Test)) {
+        return { Test: ['NONE'] };
+    }
+
+    return reconciledHealthcheck;
 }
 
 /**
@@ -469,8 +573,7 @@ class Docker extends Trigger {
 
     getWatcher(container: Container): DockerWatcher | undefined {
         return getState().watcher[`docker.${container.watcher}`] as
-            | DockerWatcher
-            | undefined;
+            DockerWatcher | undefined;
     }
 
     /**
@@ -1244,6 +1347,16 @@ class Docker extends Trigger {
             } else {
                 delete containerClone.Entrypoint;
             }
+            const reconciledHealthcheck = reconcileHealthcheck(
+                currentContainer.Config?.Healthcheck,
+                oldImageSpec.Config?.Healthcheck,
+                newImageSpec.Config?.Healthcheck,
+            );
+            if (reconciledHealthcheck !== undefined) {
+                containerClone.Healthcheck = reconciledHealthcheck;
+            } else {
+                delete containerClone.Healthcheck;
+            }
         }
 
         if (
@@ -1410,7 +1523,9 @@ class Docker extends Trigger {
     }
 
     /**
-     * Remove the superseded image (only when updateKind is tag).
+     * Remove the superseded image (best-effort; failures such as HTTP 409 when
+     * another container still references the image are logged and ignored so a
+     * completed container update is never marked as failed).
      */
     async removePreviousImage(
         dockerApi: Dockerode,
@@ -1432,15 +1547,20 @@ class Docker extends Trigger {
         try {
             await this.removeImage(dockerApi, fqOldImage, logContainer);
         } catch (e: any) {
-            if (fqOldImage !== oldImage) {
+            let pruneError = e;
+            if (fqOldImage !== oldImage && e?.statusCode !== 409) {
                 try {
                     await this.removeImage(dockerApi, oldImage, logContainer);
                     return;
-                } catch {
-                    // Fall through to throw original error
+                } catch (fallbackError: any) {
+                    if (e?.statusCode === 404 && fallbackError) {
+                        pruneError = fallbackError;
+                    }
                 }
             }
-            throw e;
+            logContainer.warn(
+                `Unable to prune previous image ${oldImage} (${pruneError?.message ?? pruneError})`,
+            );
         }
     }
 
@@ -1546,8 +1666,8 @@ class Docker extends Trigger {
         if (updateKind === 'digest') {
             return Boolean(
                 remoteDigest &&
-                    remoteDigest !== currentDigest &&
-                    remoteDigest !== '',
+                remoteDigest !== currentDigest &&
+                remoteDigest !== '',
             );
         }
 
@@ -1915,7 +2035,7 @@ class Docker extends Trigger {
                 event.emitContainerUpdateSuccess(container);
             }
 
-            // Remove previous image (only when updateKind is tag)
+            // Remove previous image
             if (this.configuration.prune) {
                 await this.removePreviousImage(
                     dockerApi,
@@ -1971,6 +2091,12 @@ class Docker extends Trigger {
      */
     async preload(container: Container): Promise<void> {
         const logContainer = this.log.child({ container: fullName(container) });
+
+        const upstreamRefusalReason = this.getUpstreamRefusalReason(container);
+        if (upstreamRefusalReason) {
+            logContainer.info(`${upstreamRefusalReason} => skip preload`);
+            return;
+        }
 
         if (!container.updateAvailable) {
             logContainer.info(
@@ -2057,12 +2183,49 @@ class Docker extends Trigger {
     }
 
     /**
+     * Return the reason why a pull-based update must be refused for this
+     * container, or undefined when the update can proceed.
+     * A container tracking an upstream image runs a locally built derivative:
+     * pulling the upstream image and recreating the container from it would
+     * silently drop the local customizations.
+     */
+    getUpstreamRefusalReason(container: Container): string | undefined {
+        return getUpstreamRefusalReason(container, this.type);
+    }
+
+    /**
+     * Throw when the container tracks an upstream image (manual runs via the
+     * API / UI must fail with an explicit error).
+     */
+    assertNotUpstreamTracked(container: Container) {
+        const reason = this.getUpstreamRefusalReason(container);
+        if (reason) {
+            this.log.warn(reason);
+            throw new Error(reason);
+        }
+    }
+
+    /**
+     * Automatic runs (simple and batch modes) skip containers tracking an
+     * upstream image with a warning instead of failing on every watch cycle.
+     */
+    mustTrigger(container: Container): boolean {
+        const reason = this.getUpstreamRefusalReason(container);
+        if (reason) {
+            this.log.warn(`${reason} => skip`);
+            return false;
+        }
+        return super.mustTrigger(container);
+    }
+
+    /**
      * Update the container.
      */
     async trigger(
         container: Container,
         options?: { runHooks?: boolean; emitEvents?: boolean },
     ): Promise<void> {
+        this.assertNotUpstreamTracked(container);
         await this.performUpdate(container, {
             gate: this.resolveRollback(container),
             runHooks: options?.runHooks,
@@ -2074,9 +2237,48 @@ class Docker extends Trigger {
      * Update the containers.
      */
     async triggerBatch(containers: Container[]) {
-        await Promise.all(
-            containers.map((container) => this.trigger(container)),
+        // One container tracking an upstream image must not reject the
+        // whole batch: skip it with a warning and update the others.
+        const containersToUpdate = containers.filter((container) => {
+            const reason = this.getUpstreamRefusalReason(container);
+            if (reason) {
+                this.log.warn(`${reason} => skip`);
+                return false;
+            }
+            return true;
+        });
+        // Let every sibling finish (success or failure) before reporting, so
+        // a partial failure never leaves other updates of the batch orphaned.
+        const results = await Promise.allSettled(
+            containersToUpdate.map((container) => this.trigger(container)),
         );
+        const failures = results
+            .map((result, index) => ({
+                result,
+                container: containersToUpdate[index],
+            }))
+            .filter(
+                (
+                    entry,
+                ): entry is {
+                    result: PromiseRejectedResult;
+                    container: Container;
+                } => entry.result.status === 'rejected',
+            );
+        if (failures.length === 1) {
+            throw failures[0].result.reason;
+        }
+        if (failures.length > 1) {
+            const details = failures
+                .map(
+                    ({ container, result }) =>
+                        `${container.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+                )
+                .join('; ');
+            throw new Error(
+                `${failures.length} container updates failed (${details})`,
+            );
+        }
     }
 }
 

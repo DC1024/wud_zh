@@ -4,6 +4,7 @@ import {
     integer,
     index,
     primaryKey,
+    uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 
@@ -73,6 +74,14 @@ export const containerImages = sqliteTable('container_images', {
     variant: text('variant'),
     created: text('created'),
     version: text('version'),
+    // Upstream (base) image tracked by a locally built container (#664)
+    upstream: text('upstream', { mode: 'json' }).$type<{
+        ref: string;
+        source: 'label' | 'oci';
+        name: string;
+        registry: { name: string; url: string };
+        tag: string;
+    }>(),
 });
 
 // Container results history table (One-to-Many with container)
@@ -118,16 +127,28 @@ export const sessions = sqliteTable('sessions', {
 });
 
 // Users table
-export const users = sqliteTable('users', {
-    id: text('id').primaryKey(),
-    username: text('username').notNull().unique(),
-    passwordHash: text('password_hash'),
-    provider: text('provider').notNull().default('local'),
-    role: text('role').notNull().default('ro'),
-    preferences: text('preferences', { mode: 'json' }),
-    createdAt: text('created_at').default(sql`(CURRENT_TIMESTAMP)`),
-    updatedAt: text('updated_at').default(sql`(CURRENT_TIMESTAMP)`),
-});
+export const users = sqliteTable(
+    'users',
+    {
+        id: text('id').primaryKey(),
+        username: text('username').notNull().unique(),
+        passwordHash: text('password_hash'),
+        provider: text('provider').notNull().default('local'),
+        oidcIssuer: text('oidc_issuer'),
+        oidcSubject: text('oidc_subject'),
+        role: text('role').notNull().default('ro'),
+        preferences: text('preferences', { mode: 'json' }),
+        createdAt: text('created_at').default(sql`(CURRENT_TIMESTAMP)`),
+        updatedAt: text('updated_at').default(sql`(CURRENT_TIMESTAMP)`),
+    },
+    (table) => [
+        uniqueIndex('idx_users_oidc_identity')
+            .on(table.oidcIssuer, table.oidcSubject)
+            .where(
+                sql`${table.oidcIssuer} IS NOT NULL AND ${table.oidcSubject} IS NOT NULL`,
+            ),
+    ],
+);
 
 // API Tokens table
 export const apiTokens = sqliteTable(

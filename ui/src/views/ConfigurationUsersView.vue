@@ -122,6 +122,15 @@
                 @click="openEditDialog(user)"
               ></v-btn>
               <v-btn
+                icon="mdi-key-remove"
+                variant="text"
+                size="small"
+                color="warning"
+                :title="$t('users.revokeTokensTooltip')"
+                class="mr-1"
+                @click="openRevokeTokensDialog(user)"
+              ></v-btn>
+              <v-btn
                 icon="mdi-delete-outline"
                 variant="text"
                 size="small"
@@ -245,6 +254,16 @@
             :hint="$t('users.resetPasswordHint')"
             persistent-hint
           ></v-text-field>
+
+          <v-checkbox
+            v-if="selectedUser.provider === 'local' && editUserPassword"
+            v-model="editUserRevokeTokens"
+            :label="$t('users.revokeAllTokens')"
+            color="warning"
+            density="compact"
+            hide-details
+            class="mt-2"
+          ></v-checkbox>
         </v-card-text>
         <v-card-actions class="px-4 pb-3">
           <v-spacer></v-spacer>
@@ -285,13 +304,45 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <!-- Revoke All API Tokens Confirmation Dialog -->
+    <v-dialog v-model="revokeTokensDialog" max-width="420">
+      <v-card rounded="lg" class="pa-2" v-if="selectedUser">
+        <v-card-title class="text-warning d-flex align-center">
+          <v-icon icon="mdi-key-remove" class="mr-2 text-warning"></v-icon>
+          {{ $t('users.revokeTokensTitle') }}
+        </v-card-title>
+        <v-card-text>
+          {{ $t('users.revokeTokensConfirmPrefix') }}<strong>{{ selectedUser.username }}</strong>{{ $t('users.revokeTokensConfirmSuffix') }}
+        </v-card-text>
+        <v-card-actions class="px-4 pb-3">
+          <v-spacer></v-spacer>
+          <v-btn variant="text" @click="revokeTokensDialog = false">{{ $t('containers.cancel') }}</v-btn>
+          <v-btn
+            color="warning"
+            variant="flat"
+            :loading="actionLoading"
+            @click="submitRevokeUserTokens"
+          >
+            {{ $t('users.revokeAll') }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
 <script lang="ts">
 import { defineComponent, ref, computed, onMounted, inject } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { listUsers, createUser, updateUser, deleteUser, UserItem } from '@/services/user';
+import {
+  listUsers,
+  createUser,
+  updateUser,
+  deleteUser,
+  revokeUserTokens,
+  UserItem,
+} from '@/services/user';
 import { getUser } from '@/services/auth';
 
 export default defineComponent({
@@ -318,8 +369,10 @@ export default defineComponent({
     const selectedUser = ref<UserItem | null>(null);
     const editUserRole = ref<'admin' | 'rw' | 'ro'>('ro');
     const editUserPassword = ref('');
+    const editUserRevokeTokens = ref(true);
 
     const deleteDialog = ref(false);
+    const revokeTokensDialog = ref(false);
 
     const roleOptions = computed(() => [
       {
@@ -433,6 +486,7 @@ export default defineComponent({
       selectedUser.value = user;
       editUserRole.value = user.role;
       editUserPassword.value = '';
+      editUserRevokeTokens.value = true;
       editDialog.value = true;
     };
 
@@ -440,11 +494,18 @@ export default defineComponent({
       if (!selectedUser.value) return;
       actionLoading.value = true;
       try {
-        const payload: { role?: 'admin' | 'rw' | 'ro'; password?: string } = {
+        const payload: {
+          role?: 'admin' | 'rw' | 'ro';
+          password?: string;
+          revokeTokens?: boolean;
+        } = {
           role: editUserRole.value,
         };
         if (editUserPassword.value) {
           payload.password = editUserPassword.value;
+          if (editUserRevokeTokens.value) {
+            payload.revokeTokens = true;
+          }
         }
         await updateUser(selectedUser.value.id, payload);
         notify(t('users.updated', { name: selectedUser.value.username }), 'success');
@@ -452,6 +513,36 @@ export default defineComponent({
         await loadUsers();
       } catch (e: any) {
         notify(e.message || t('users.updateError'), 'error');
+      } finally {
+        actionLoading.value = false;
+      }
+    };
+
+    const openRevokeTokensDialog = (user: UserItem) => {
+      selectedUser.value = user;
+      revokeTokensDialog.value = true;
+    };
+
+    const submitRevokeUserTokens = async () => {
+      if (!selectedUser.value) return;
+      actionLoading.value = true;
+      try {
+        const result = await revokeUserTokens(selectedUser.value.id);
+        notify(
+          result.revokedCount > 0
+            ? t('users.tokensRevoked', {
+                n: result.revokedCount,
+                s: result.revokedCount > 1 ? 's' : '',
+                name: selectedUser.value.username,
+              })
+            : t('users.noTokensToRevoke', {
+                name: selectedUser.value.username,
+              }),
+          'success',
+        );
+        revokeTokensDialog.value = false;
+      } catch (e: any) {
+        notify(e.message || t('users.tokensRevokeError'), 'error');
       } finally {
         actionLoading.value = false;
       }
@@ -494,7 +585,9 @@ export default defineComponent({
       selectedUser,
       editUserRole,
       editUserPassword,
+      editUserRevokeTokens,
       deleteDialog,
+      revokeTokensDialog,
       getRoleColor,
       formatRole,
       formatDate,
@@ -504,6 +597,8 @@ export default defineComponent({
       submitAddUser,
       openEditDialog,
       submitEditUser,
+      openRevokeTokensDialog,
+      submitRevokeUserTokens,
       openDeleteDialog,
       submitDeleteUser,
     };

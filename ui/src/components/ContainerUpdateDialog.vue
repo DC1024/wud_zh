@@ -6,9 +6,9 @@
   >
     <v-card class="rounded-lg">
       <v-toolbar color="primary" density="compact" class="px-2">
-        <v-icon class="mr-2">mdi-package-down</v-icon>
+        <v-icon class="mr-2">{{ isUpstreamTracked ? 'mdi-source-branch' : 'mdi-package-down' }}</v-icon>
         <v-toolbar-title class="text-subtitle-1 font-weight-bold">
-          {{ $t('containers.updateTitle') }}
+          {{ isUpstreamTracked ? $t('containers.rebuildTitle') : $t('containers.updateTitle') }}
         </v-toolbar-title>
         <v-spacer />
         <v-btn
@@ -39,18 +39,48 @@
         >
           <div class="text-center">
             <div class="text-caption text-grey mb-1">{{ $t('containers.currentVersion') }}</div>
-            <v-chip label size="small" variant="outlined" color="info">
+            <v-tooltip v-if="currentVersionTooltip" bottom>
+              <template v-slot:activator="{ props }">
+                <v-chip label size="small" variant="outlined" color="info" v-bind="props">
+                  {{ currentVersion }}
+                </v-chip>
+              </template>
+              <span class="text-caption">{{ currentVersionTooltip }}</span>
+            </v-tooltip>
+            <v-chip v-else label size="small" variant="outlined" color="info">
               {{ currentVersion }}
             </v-chip>
           </div>
           <v-icon color="primary" size="small">mdi-arrow-right</v-icon>
           <div class="text-center">
             <div class="text-caption text-grey mb-1">{{ $t('containers.availableVersion') }}</div>
-            <v-chip label size="small" variant="flat" color="primary">
+            <v-tooltip v-if="newVersionTooltip" bottom>
+              <template v-slot:activator="{ props }">
+                <v-chip label size="small" variant="flat" color="primary" v-bind="props">
+                  {{ displayNewVersion }}
+                </v-chip>
+              </template>
+              <span class="text-caption">{{ newVersionTooltip }}</span>
+            </v-tooltip>
+            <v-chip v-else label size="small" variant="flat" color="primary">
               {{ displayNewVersion }}
             </v-chip>
           </div>
         </div>
+
+        <v-alert
+          v-if="isUpstreamTracked"
+          type="info"
+          variant="tonal"
+          density="compact"
+          icon="mdi-source-branch"
+          class="mb-3 text-caption"
+        >
+          {{ $t('update.rebuildUpstreamPrefix') }}
+          <strong>{{ upstreamRef }}</strong>{{ $t('update.rebuildUpstreamMiddle')
+          }}<strong>{{ upstreamTarget }}</strong
+          >{{ $t('update.rebuildUpstreamSuffix') }}
+        </v-alert>
 
         <v-alert
           v-if="container.isCoolingDown"
@@ -72,6 +102,16 @@
           />
           <span class="text-caption text-grey">{{ $t('containers.loadingTriggers') }}</span>
         </div>
+
+        <v-alert
+          v-else-if="triggers.length === 0 && isUpstreamTracked"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mt-3 text-caption"
+        >
+          {{ $t('update.noCommandTriggerForRebuild', { target: upstreamTarget }) }}
+        </v-alert>
 
         <v-alert
           v-else-if="triggers.length === 0"
@@ -132,10 +172,18 @@
           size="small"
           :loading="isUpdating"
           :disabled="!selectedTrigger || isUpdating || triggers.length === 0"
-          :prepend-icon="container.isCoolingDown ? 'mdi-lightning-bolt' : 'mdi-package-down'"
+          :prepend-icon="container.isCoolingDown ? 'mdi-lightning-bolt' : isUpstreamTracked ? 'mdi-source-branch' : 'mdi-package-down'"
           @click="confirmUpdate"
         >
-          {{ container.isCoolingDown ? $t('containers.updateNow') : $t('containers.update') }}
+          {{
+            container.isCoolingDown
+              ? isUpstreamTracked
+                ? $t('containers.rebuildNow')
+                : $t('containers.updateNow')
+              : isUpstreamTracked
+                ? $t('containers.rebuild')
+                : $t('containers.update')
+          }}
         </v-btn>
       </v-card-actions>
     </v-card>
@@ -145,11 +193,23 @@
 <script lang="ts">
 import { defineComponent, inject, PropType } from "vue";
 import { getContainerTriggers, runTrigger } from "@/services/container";
+import {
+  formatCurrentVersion,
+  formatNewVersion,
+  FormattedCurrentVersion,
+  FormattedNewVersion,
+  VersionFilters,
+} from "@/services/version";
 
 // Kept in sync with UPDATE_TRIGGER_TYPES in app/triggers/associatedTriggers.ts,
 // which the Home Assistant MQTT install handler also uses so both surfaces
 // agree on what counts as an "update trigger" for a container.
 export const UPDATER_TRIGGER_TYPES = ["docker", "dockercompose", "command", "nomad"];
+
+// Triggers that update by pulling the image and recreating the container.
+// They refuse containers tracking an upstream image (locally built derivative),
+// so the dialog does not offer them for such containers.
+export const PULL_BASED_TRIGGER_TYPES = ["docker", "dockercompose", "nomad"];
 
 interface TriggerConfig {
   threshold?: string;
@@ -174,7 +234,15 @@ interface ContainerUpdateDialogProps {
     path?: string;
     registry?: { name?: string };
     tag?: { value?: string };
+    version?: string;
     created?: string;
+    upstream?: {
+      ref?: string;
+      source?: string;
+      name?: string;
+      registry?: { name?: string };
+      tag?: string;
+    };
   };
   updateKind?: {
     kind?: string;
@@ -185,6 +253,7 @@ interface ContainerUpdateDialogProps {
   result?: {
     created?: string;
     tag?: string;
+    version?: string;
     digest?: string;
   };
   isCoolingDown?: boolean;
@@ -229,57 +298,86 @@ export default defineComponent({
     containerImageName(): string {
       return this.container?.image?.name || this.container?.image?.path || "";
     },
+    isUpstreamTracked(): boolean {
+      return Boolean(this.container?.image?.upstream);
+    },
+    upstreamRef(): string {
+      const upstream = this.container?.image?.upstream;
+      return upstream?.ref || upstream?.name || "";
+    },
+    filters(): VersionFilters {
+      return (this as unknown as { $filters?: VersionFilters }).$filters || {};
+    },
+    formattedCurrentVersion(): FormattedCurrentVersion {
+      return formatCurrentVersion(this.container);
+    },
+    formattedNewVersion(): FormattedNewVersion {
+      return formatNewVersion(this.container, 15, this.filters);
+    },
+    upstreamTarget(): string {
+      const upstream = this.container?.image?.upstream;
+      if (!upstream) return "";
+      const name = upstream.name || upstream.ref || "";
+      const tag =
+        this.container?.result?.tag ||
+        (this.container?.updateKind?.kind !== "digest"
+          ? this.container?.updateKind?.remoteValue
+          : undefined) ||
+        upstream.tag ||
+        this.container?.image?.tag?.value ||
+        "";
+      return tag ? `${name}:${tag}` : name;
+    },
     currentVersion(): string {
       if (!this.container) return this.$t("containers.unknownVersion");
-      if (this.container.image?.tag?.value) {
-        return this.container.image.tag.value;
+      if (this.formattedCurrentVersion.inlineLabel) {
+        return this.formattedCurrentVersion.inlineLabel;
       }
       if (this.container.updateKind?.localValue) {
         if (this.container.updateKind.kind === "digest") {
-          const filters = (this as unknown as { $filters?: { short: (v: string, l: number) => string } }).$filters;
-          return filters?.short
-            ? filters.short(this.container.updateKind.localValue, 15)
+          const shortFn = this.filters.short;
+          return shortFn
+            ? shortFn(this.container.updateKind.localValue, 15)
             : this.container.updateKind.localValue.substring(0, 15);
         }
         return this.container.updateKind.localValue;
       }
       return this.$t("containers.unknownVersion");
     },
+    currentVersionTooltip(): string | undefined {
+      if (this.formattedCurrentVersion.secondary) {
+        return this.$t("containers.versionWithValue", {
+          version: this.formattedCurrentVersion.secondary,
+        });
+      }
+      if (
+        !this.container?.image?.tag?.value &&
+        this.container?.updateKind?.kind === "digest" &&
+        this.container.updateKind.localValue
+      ) {
+        return this.container.updateKind.localValue;
+      }
+      return undefined;
+    },
     displayNewVersion(): string {
       if (this.newVersion) {
         return this.newVersion;
       }
       if (!this.container) return this.$t("containers.unknownVersion");
-      let version = this.$t("containers.unknownVersion");
-      if (
-        this.container.result?.created &&
-        this.container.image?.created !== this.container.result?.created
-      ) {
-        const filters = (this as unknown as { $filters?: { dateTime: (d: string) => string } }).$filters;
-        version = filters?.dateTime
-          ? filters.dateTime(this.container.result.created)
-          : this.container.result.created;
+      return this.formattedNewVersion.inlineLabel;
+    },
+    newVersionTooltip(): string | undefined {
+      if (this.newVersion) {
+        return undefined;
       }
-      if (this.container.result?.tag) {
-        version = this.container.result.tag;
+      const formatted = this.formattedNewVersion;
+      if (formatted.isRebuild) {
+        const rebuildLabel = this.$t("containers.sameVersionRebuilt");
+        return formatted.fullDigest
+          ? `${rebuildLabel} (${formatted.fullDigest})`
+          : rebuildLabel;
       }
-      if (this.container.updateKind?.remoteValue) {
-        version = this.container.updateKind.remoteValue;
-      }
-      if (
-        this.container.updateKind?.kind === "digest" ||
-        (!this.container.result?.tag && this.container.result?.digest)
-      ) {
-        const digest =
-          this.container.updateKind?.remoteValue ||
-          this.container.result?.digest ||
-          version;
-        const filters = (this as unknown as { $filters?: { short: (v: string, l: number) => string } }).$filters;
-        version = filters?.short
-          ? filters.short(digest, 15)
-          : digest.substring(0, 15);
-      }
-      return version;
+      return formatted.tooltip;
     },
     singleTriggerLabel(): string {
       if (this.triggers.length !== 1) return "";
@@ -340,8 +438,10 @@ export default defineComponent({
       this.loadingTriggers = true;
       try {
         const rawTriggers = (await getContainerTriggers(this.container.id)) || [];
-        this.triggers = rawTriggers.filter((t: ContainerTriggerItem) =>
-          UPDATER_TRIGGER_TYPES.includes(t.type),
+        this.triggers = rawTriggers.filter(
+          (t: ContainerTriggerItem) =>
+            UPDATER_TRIGGER_TYPES.includes(t.type) &&
+            (!this.isUpstreamTracked || !PULL_BASED_TRIGGER_TYPES.includes(t.type)),
         );
         this.selectDefaultTrigger();
       } catch {

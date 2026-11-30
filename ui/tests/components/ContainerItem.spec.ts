@@ -202,6 +202,31 @@ describe('ContainerItem', () => {
     expect(wrapper.vm.newVersion).toBe('sha256:12345678...');
   });
 
+  it('displays OCI current and update versions for floating tags (#1607)', async () => {
+    await wrapper.setProps({
+      container: {
+        ...mockContainer,
+        image: {
+          ...mockContainer.image,
+          tag: { value: 'stable', semver: false },
+          version: '2026.11.2',
+        },
+        updateKind: {
+          kind: 'digest',
+          remoteValue: 'sha256:1234567890abcdef1234567890abcdef1234567890abcdef',
+          semverDiff: 'patch',
+        },
+        result: {
+          digest: 'sha256:1234567890abcdef1234567890abcdef1234567890abcdef',
+          version: '2026.11.3',
+        },
+      },
+    });
+    expect(wrapper.vm.currentVersion).toBe('stable (2026.11.2)');
+    expect(wrapper.vm.newVersion).toBe('2026.11.3');
+    expect(wrapper.text()).toContain('stable (2026.11.2)');
+  });
+
   it('shows update button when update is available and user has write access', async () => {
     wrapper.vm.showDetail = true;
     await wrapper.vm.$nextTick();
@@ -331,5 +356,44 @@ describe('ContainerItem', () => {
     expect(releaseNotesBtn).toBeDefined();
     expect(releaseNotesBtn.attributes('href')).toBe('https://github.com/org/repo/releases/tag/v2.0.0');
     expect(releaseNotesBtn.attributes('title')).toBe('Release notes (2.0.0)');
+  });
+});
+describe('ContainerItem - upstream image tracking (#664)', () => {
+  const upstreamContainer = {
+    ...mockContainer,
+    image: {
+      ...mockContainer.image,
+      name: 'library/caddy-porkbun',
+      upstream: {
+        ref: 'caddy',
+        source: 'label',
+        name: 'library/caddy',
+        registry: { name: 'hub' },
+        tag: '1.0.0',
+      },
+    },
+  };
+
+  it('shows the upstream chip and a Rebuild button', () => {
+    const wrapper = mount(ContainerItem, {
+      props: { container: upstreamContainer, groupingLabel: '', oldestFirst: false },
+    });
+    const html = wrapper.html();
+    expect(html).toContain('mdi-source-branch');
+    expect(wrapper.text()).toContain(
+      'Locally built image tracking upstream library/caddy:1.0.0',
+    );
+    expect(wrapper.text()).toContain('Rebuild');
+    wrapper.unmount();
+  });
+
+  it('does not show the upstream chip for regular containers', () => {
+    const wrapper = mount(ContainerItem, {
+      props: { container: mockContainer, groupingLabel: '', oldestFirst: false },
+    });
+    expect(wrapper.html()).not.toContain('mdi-source-branch');
+    expect(wrapper.text()).toContain('Update');
+    expect(wrapper.text()).not.toContain('Rebuild');
+    wrapper.unmount();
   });
 });

@@ -7,6 +7,7 @@ import Docker, {
     getRepoDigest,
     isDockerRecreateTempName,
     MAX_DOCKER_EVENT_BYTES,
+    getLookupContainer,
 } from './Docker';
 import Registry, {
     UnsupportedArtifactError,
@@ -279,9 +280,8 @@ describe('Docker Watcher', () => {
                     Created: '2023-01-01',
                     RepoDigests: ['nginx@sha256:local'],
                 });
-                const containerModule = await import(
-                    '../../../model/container'
-                );
+                const containerModule =
+                    await import('../../../model/container');
                 containerModule.validate.mockImplementation((value) => value);
                 const result = await docker.addImageDetailsToContainer({
                     Id: '123',
@@ -433,9 +433,8 @@ describe('Docker Watcher', () => {
                     Os: 'linux',
                     RepoDigests: [],
                 });
-                const containerModule = await import(
-                    '../../../model/container'
-                );
+                const containerModule =
+                    await import('../../../model/container');
                 containerModule.validate.mockImplementation((value) => value);
                 const result = await docker.addImageDetailsToContainer({
                     Id: '123',
@@ -471,9 +470,8 @@ describe('Docker Watcher', () => {
                     Os: 'linux',
                     RepoDigests: [],
                 });
-                const containerModule = await import(
-                    '../../../model/container'
-                );
+                const containerModule =
+                    await import('../../../model/container');
                 containerModule.validate.mockImplementation((value) => value);
                 const result = await docker.addImageDetailsToContainer(
                     {
@@ -543,9 +541,8 @@ describe('Docker Watcher', () => {
                     Os: 'linux',
                     RepoDigests: [],
                 });
-                const containerModule = await import(
-                    '../../../model/container'
-                );
+                const containerModule =
+                    await import('../../../model/container');
                 containerModule.validate.mockImplementation((value) => value);
                 const result = await docker.addImageDetailsToContainer({
                     Id: '123',
@@ -654,6 +651,59 @@ describe('Docker Watcher', () => {
                 include: '^prod-.*',
             };
             expect(() => docker.validateConfiguration(config)).not.toThrow();
+        });
+
+        test('should expose only the socket when no host is set', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            const masked = docker.maskConfiguration();
+            expect(masked.socket).toBe('/var/run/docker.sock');
+            expect(masked).not.toHaveProperty('port');
+        });
+
+        test('should expose host and port, not the socket, when a host is set', async () => {
+            await docker.register('watcher', 'docker', 'test', {
+                host: '192.168.1.10',
+                port: 2375,
+            });
+            const masked = docker.maskConfiguration();
+            expect(masked.host).toBe('192.168.1.10');
+            expect(masked.port).toBe(2375);
+            expect(masked).not.toHaveProperty('socket');
+        });
+
+        test('should hide TLS files when no host is set', async () => {
+            await docker.register('watcher', 'docker', 'test', {
+                cafile: '/ca.pem',
+                certfile: '/cert.pem',
+                keyfile: '/key.pem',
+            });
+            const masked = docker.maskConfiguration();
+            expect(masked.socket).toBe('/var/run/docker.sock');
+            expect(masked).not.toHaveProperty('cafile');
+            expect(masked).not.toHaveProperty('certfile');
+            expect(masked).not.toHaveProperty('keyfile');
+        });
+
+        test('should expose TLS files when a host is set', async () => {
+            mockFs.readFileSync.mockReturnValue('cert-content');
+            await docker.register('watcher', 'docker', 'test', {
+                host: '192.168.1.10',
+                cafile: '/ca.pem',
+                certfile: '/cert.pem',
+                keyfile: '/key.pem',
+            });
+            const masked = docker.maskConfiguration();
+            expect(masked.cafile).toBe('/ca.pem');
+            expect(masked.certfile).toBe('/cert.pem');
+            expect(masked.keyfile).toBe('/key.pem');
+        });
+
+        test('should not modify the stored configuration when masking', async () => {
+            await docker.register('watcher', 'docker', 'test', {
+                host: '192.168.1.10',
+            });
+            docker.maskConfiguration();
+            expect(docker.configuration.socket).toBe('/var/run/docker.sock');
         });
     });
 
@@ -3930,9 +3980,8 @@ describe('Docker Watcher', () => {
                         },
                     },
                 });
-                const containerModule = await import(
-                    '../../../model/container'
-                );
+                const containerModule =
+                    await import('../../../model/container');
                 // @ts-ignore
                 containerModule.validate.mockReturnValue({ id: '123' });
 
@@ -6807,8 +6856,7 @@ describe('Docker Watcher', () => {
                 // Case 1: deregistered while getEvents callback is pending during reconnect
                 docker.hasConnectedEvents = true;
                 let pendingCallback:
-                    | ((err: any, stream?: any) => void)
-                    | undefined;
+                    ((err: any, stream?: any) => void) | undefined;
                 mockDockerApi.getEvents.mockImplementation(
                     (_opts, callback) => {
                         pendingCallback = callback;
@@ -8034,6 +8082,747 @@ describe('Docker Watcher', () => {
                     'old-c123',
                 );
             });
+        });
+    });
+
+    describe('Upstream image tracking (#664)', () => {
+        const hubProvider = () => ({
+            getId: () => 'hub',
+            match: (url) => !url || /docker\.io$/.test(url),
+            normalizeImage: (image) => ({
+                ...image,
+                name: image.name.includes('/')
+                    ? image.name
+                    : `library/${image.name}`,
+                registry: {
+                    ...image.registry,
+                    url: 'https://registry-1.docker.io/v2',
+                },
+            }),
+            getTags: jest.fn().mockResolvedValue([]),
+            shouldWatchDigest: jest.fn(() => true),
+        });
+        const fullLog = () => {
+            const l = {
+                info: jest.fn(),
+                warn: jest.fn(),
+                debug: jest.fn(),
+                error: jest.fn(),
+                child: jest.fn(),
+            };
+            l.child.mockReturnValue(l);
+            return l;
+        };
+        const upstream = {
+            ref: 'caddy',
+            source: 'label',
+            name: 'library/caddy',
+            registry: { name: 'hub', url: 'https://registry-1.docker.io/v2' },
+            tag: '2.9.1-alpine',
+        };
+
+        test('getLookupContainer returns the container itself without upstream', () => {
+            const c = {
+                image: {
+                    name: 'library/nginx',
+                    registry: { name: 'hub', url: 'u' },
+                    tag: { value: '1.0.0', semver: true },
+                },
+            };
+            expect(getLookupContainer(c)).toBe(c);
+        });
+
+        test('getLookupContainer swaps name, registry and tag for the upstream ones without touching the container', () => {
+            const c = {
+                name: 'caddy',
+                image: {
+                    name: 'library/caddy-porkbun',
+                    registry: { name: 'hub', url: 'u' },
+                    tag: { value: 'custom', semver: true },
+                    digest: { watch: false },
+                    upstream,
+                },
+            };
+            const lookup = getLookupContainer(c);
+            expect(lookup).not.toBe(c);
+            expect(lookup.image.name).toBe('library/caddy');
+            expect(lookup.image.registry).toEqual(upstream.registry);
+            expect(lookup.image.tag).toEqual({
+                value: '2.9.1-alpine',
+                semver: true,
+            });
+            expect(c.image.name).toBe('library/caddy-porkbun');
+            expect(c.image.tag.value).toBe('custom');
+        });
+
+        test('addImageDetailsToContainer resolves the upstream image from the wud label and disables digest watching', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:2.9.1-alpine'],
+            });
+            mockParse
+                .mockReturnValueOnce({
+                    path: 'caddy-porkbun',
+                    tag: '2.9.1-alpine',
+                })
+                .mockReturnValueOnce({ path: 'caddy' });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: {
+                    'wud.image.name': 'caddy',
+                    'wud.watch.digest': 'true',
+                },
+            });
+
+            expect(result.image.name).toBe('library/caddy-porkbun');
+            expect(result.image.tag.value).toBe('2.9.1-alpine');
+            expect(result.image.upstream).toEqual(upstream);
+            expect(result.image.digest.watch).toBe(false);
+            expect(docker.log.info).toHaveBeenCalledWith(
+                expect.stringContaining('Tracking upstream image caddy'),
+            );
+        });
+
+        test('addImageDetailsToContainer falls back to the OCI base image annotation and uses its tag as baseline', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:custom'],
+            });
+            mockParse
+                .mockReturnValueOnce({ path: 'caddy-porkbun', tag: 'custom' })
+                .mockReturnValueOnce({
+                    domain: 'docker.io',
+                    path: 'library/caddy',
+                    tag: '2.9.1-alpine',
+                });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:custom',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: {
+                    'wud.image.upstream.oci': 'true',
+                    'org.opencontainers.image.base.name':
+                        'docker.io/library/caddy:2.9.1-alpine',
+                },
+            });
+
+            expect(result.image.tag.value).toBe('custom');
+            expect(result.image.upstream).toEqual({
+                ...upstream,
+                ref: 'docker.io/library/caddy:2.9.1-alpine',
+                source: 'oci',
+            });
+            expect(mockTag.parse).toHaveBeenCalledWith('2.9.1-alpine');
+        });
+
+        test('addImageDetailsToContainer reads the OCI base image annotation from the image config when absent from the container labels', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:custom'],
+                Config: {
+                    Labels: {
+                        'org.opencontainers.image.base.name':
+                            'docker.io/library/caddy:2.9.1-alpine',
+                    },
+                },
+            });
+            mockParse
+                .mockReturnValueOnce({ path: 'caddy-porkbun', tag: 'custom' })
+                .mockReturnValueOnce({
+                    domain: 'docker.io',
+                    path: 'library/caddy',
+                    tag: '2.9.1-alpine',
+                });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:custom',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.upstream.oci': 'true' },
+            });
+
+            expect(result.image.upstream).toEqual({
+                ...upstream,
+                ref: 'docker.io/library/caddy:2.9.1-alpine',
+                source: 'oci',
+            });
+        });
+
+        test('addImageDetailsToContainer ignores the OCI base image annotation of a published image without opt-in (#1611)', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['autobrr/qui:v1.37.0'],
+                Config: {
+                    Labels: {
+                        'org.opencontainers.image.base.name': 'alpine:3.23',
+                    },
+                },
+            });
+            mockParse.mockReturnValueOnce({
+                path: 'autobrr/qui',
+                tag: 'v1.37.0',
+            });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'autobrr/qui:v1.37.0',
+                Names: ['/qui'],
+                State: 'running',
+                Labels: {
+                    'org.opencontainers.image.base.name': 'alpine:3.23',
+                },
+            });
+
+            expect(result.image.name).toBe('autobrr/qui');
+            expect(result.image.tag.value).toBe('v1.37.0');
+            expect(result.image.upstream).toBeUndefined();
+            expect(result.result).toEqual({ tag: 'v1.37.0' });
+            expect(docker.log.info).not.toHaveBeenCalledWith(
+                expect.stringContaining('Tracking upstream image'),
+            );
+        });
+
+        test('addImageDetailsToContainer re-evaluates a stored container whose OCI upstream was resolved without opt-in and drops its result (#1611)', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            storeContainer.getContainer.mockReturnValue({
+                id: '123',
+                name: 'qui',
+                displayName: 'qui',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'autobrr/qui',
+                    tag: { value: 'v1.37.0', semver: true },
+                    digest: { watch: false },
+                    upstream: {
+                        ...upstream,
+                        ref: 'alpine:3.23',
+                        source: 'oci',
+                        name: 'library/alpine',
+                        tag: '3.23',
+                    },
+                },
+                result: { tag: '3.24' },
+                labels: {},
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['autobrr/qui:v1.37.0'],
+            });
+            mockParse.mockReturnValueOnce({
+                path: 'autobrr/qui',
+                tag: 'v1.37.0',
+            });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'autobrr/qui:v1.37.0',
+                Names: ['/qui'],
+                State: 'running',
+                Labels: {
+                    'org.opencontainers.image.base.name': 'alpine:3.23',
+                },
+            });
+
+            expect(mockImage.inspect).toHaveBeenCalled();
+            expect(result.image.upstream).toBeUndefined();
+            expect(result.result).toEqual({ tag: 'v1.37.0' });
+            expect(docker.log.info).toHaveBeenCalledWith(
+                expect.stringContaining('upstream image declaration changed'),
+            );
+        });
+
+        test('addImageDetailsToContainer keeps a stored container whose upstream came from the image config annotation (no label)', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            storeContainer.getContainer.mockReturnValue({
+                id: '123',
+                name: 'caddy',
+                displayName: 'caddy',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'library/caddy-porkbun',
+                    tag: { value: 'custom', semver: true },
+                    digest: { watch: false },
+                    upstream: {
+                        ...upstream,
+                        ref: 'docker.io/library/caddy:2.9.1-alpine',
+                        source: 'oci',
+                    },
+                },
+                labels: {},
+            });
+
+            await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:custom',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.upstream.oci': 'true' },
+            });
+
+            expect(mockImage.inspect).not.toHaveBeenCalled();
+        });
+
+        test('addImageDetailsToContainer does not re-evaluate a stored container because of an invalid upstream declaration', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            storeContainer.getContainer.mockReturnValue({
+                id: '123',
+                name: 'caddy',
+                displayName: 'caddy',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'library/caddy-porkbun',
+                    tag: { value: '2.9.1-alpine', semver: true },
+                    digest: { watch: false },
+                },
+                labels: { 'wud.image.name': '@sha256:abc' },
+            });
+            await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.name': '@sha256:abc' },
+            });
+
+            expect(mockImage.inspect).not.toHaveBeenCalled();
+        });
+
+        test('resolveWatchDigest honours the digest label unless the container tracks an upstream image', () => {
+            const labels = { 'wud.watch.digest': 'true' };
+            expect(
+                docker.resolveWatchDigest(
+                    'caddy',
+                    labels,
+                    true,
+                    undefined,
+                    'x',
+                ),
+            ).toBe(true);
+            expect(
+                docker.resolveWatchDigest(
+                    'caddy',
+                    labels,
+                    true,
+                    undefined,
+                    'x',
+                    true,
+                ),
+            ).toBe(false);
+        });
+
+        test('addImageDetailsToContainer ignores an invalid upstream reference with a warning', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:2.9.1-alpine'],
+            });
+            mockParse.mockReturnValueOnce({
+                path: 'caddy-porkbun',
+                tag: '2.9.1-alpine',
+            });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.name': '@sha256:abc' },
+            });
+
+            expect(result.image.upstream).toBeUndefined();
+            expect(docker.log.warn).toHaveBeenCalledWith(
+                expect.stringContaining('Invalid upstream image reference'),
+            );
+        });
+
+        test('addImageDetailsToContainer warns when no registry matches the upstream image', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:2.9.1-alpine'],
+            });
+            mockParse
+                .mockReturnValueOnce({
+                    path: 'caddy-porkbun',
+                    tag: '2.9.1-alpine',
+                })
+                .mockReturnValueOnce({
+                    domain: 'registry.example.com',
+                    path: 'org/base',
+                    tag: '1.0.0',
+                });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: {
+                    'wud.image.name': 'registry.example.com/org/base:1.0.0',
+                },
+            });
+
+            expect(result.image.upstream).toEqual({
+                ref: 'registry.example.com/org/base:1.0.0',
+                source: 'label',
+                name: 'org/base',
+                registry: { name: 'unknown', url: 'registry.example.com' },
+                tag: '1.0.0',
+            });
+            expect(docker.log.warn).toHaveBeenCalledWith(
+                expect.stringContaining(
+                    'No Registry Provider found for upstream image',
+                ),
+            );
+        });
+
+        test('findNewVersion looks up the upstream image instead of the local one', async () => {
+            const provider = hubProvider();
+            registry.getState.mockReturnValue({ registry: { hub: provider } });
+            const container = {
+                name: 'caddy',
+                labels: {
+                    'wud.image.name': 'caddy',
+                    'wud.watch.digest': 'true',
+                },
+                image: {
+                    name: 'library/caddy-porkbun',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    tag: { value: '2.9.1-alpine', semver: true },
+                    digest: { watch: true, repo: 'sha256:local' },
+                    upstream,
+                },
+            };
+            const result = await docker.findNewVersion(container, fullLog());
+
+            expect(provider.getTags).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    name: 'library/caddy',
+                    registry: upstream.registry,
+                    tag: { value: '2.9.1-alpine', semver: true },
+                }),
+            );
+            expect(container.image.name).toBe('library/caddy-porkbun');
+            expect(container.image.digest.watch).toBe(false);
+            expect(result.tag).toBe('2.9.1-alpine');
+            expect(result.digest).toBeUndefined();
+        });
+
+        test('addImageDetailsToContainer re-evaluates a stored container when the upstream declaration changes', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            storeContainer.getContainer.mockReturnValue({
+                id: '123',
+                name: 'caddy',
+                displayName: 'caddy',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'library/caddy-porkbun',
+                    tag: { value: '2.9.1-alpine', semver: true },
+                    digest: { watch: false },
+                },
+                labels: {},
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:2.9.1-alpine'],
+            });
+            mockParse
+                // validity check of the declared upstream (cache invalidation)
+                .mockReturnValueOnce({ path: 'caddy' })
+                .mockReturnValueOnce({
+                    path: 'caddy-porkbun',
+                    tag: '2.9.1-alpine',
+                })
+                .mockReturnValueOnce({ path: 'caddy' });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.name': 'caddy' },
+            });
+
+            expect(mockImage.inspect).toHaveBeenCalled();
+            expect(result.image.upstream).toEqual(upstream);
+            expect(docker.log.info).toHaveBeenCalledWith(
+                expect.stringContaining('upstream image declaration changed'),
+            );
+        });
+
+        test('addImageDetailsToContainer keeps the stored container when the upstream declaration is unchanged', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            const existing = {
+                id: '123',
+                name: 'caddy',
+                displayName: 'caddy',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'library/caddy-porkbun',
+                    tag: { value: '2.9.1-alpine', semver: true },
+                    digest: { watch: false },
+                    upstream,
+                },
+                labels: { 'wud.image.name': 'caddy' },
+            };
+            storeContainer.getContainer.mockReturnValue(existing);
+
+            await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.name': 'caddy' },
+            });
+
+            expect(mockImage.inspect).not.toHaveBeenCalled();
+        });
+
+        test('addImageDetailsToContainer initializes fallback result.tag to upstream.tag so a failed lookup does not report a false update', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const actualContainer = jest.requireActual(
+                '../../../model/container',
+            );
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation(
+                actualContainer.validate,
+            );
+            mockTag.transform.mockImplementation((_formula, tag) => tag);
+            mockTag.parse.mockReturnValue({ major: 2, minor: 9, patch: 1 });
+
+            const provider = hubProvider();
+            provider.getTags.mockRejectedValue(
+                new Error('registry unavailable'),
+            );
+            registry.getState.mockReturnValue({
+                registry: { hub: provider },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:custom'],
+            });
+            mockParse
+                .mockReturnValueOnce({ path: 'caddy-porkbun', tag: 'custom' })
+                .mockReturnValueOnce({
+                    domain: 'docker.io',
+                    path: 'library/caddy',
+                    tag: '2.9.1-alpine',
+                });
+
+            const container = await docker.addImageDetailsToContainer(
+                {
+                    Id: '123',
+                    Image: 'caddy-porkbun:custom',
+                    Names: ['/caddy'],
+                    State: 'running',
+                    Labels: {
+                        'wud.image.name': 'caddy:2.9.1-alpine',
+                    },
+                },
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                { forceRefresh: true },
+            );
+
+            expect(container.image.tag.value).toBe('custom');
+            expect(container.image.upstream.tag).toBe('2.9.1-alpine');
+            expect(container.result.tag).toBe('2.9.1-alpine');
+            expect(container.updateAvailable).toBe(false);
+
+            storeContainer.getContainer.mockReturnValue(undefined);
+            storeContainer.insertContainer.mockImplementation((c) => c);
+
+            const report = await docker.checkContainer(container);
+
+            expect(report.container.error).toEqual({
+                message:
+                    'Failed to fetch tags from registry (registry unavailable)',
+            });
+            expect(report.container.result.tag).toBe('2.9.1-alpine');
+            expect(report.container.updateAvailable).toBe(false);
+        });
+
+        test('addImageDetailsToContainer invalidates cache when the stored upstream registry is no longer registered', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.log = fullLog();
+            const containerModule = await import('../../../model/container');
+            containerModule.validate.mockImplementation((value) => value);
+            registry.getState.mockReturnValue({
+                registry: { hub: hubProvider() },
+            });
+            storeContainer.getContainer.mockReturnValue({
+                id: '123',
+                name: 'caddy',
+                displayName: 'caddy',
+                status: 'running',
+                image: {
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'library/caddy-porkbun',
+                    tag: { value: '2.9.1-alpine', semver: true },
+                    digest: { watch: false },
+                    upstream: {
+                        ...upstream,
+                        registry: {
+                            name: 'deleted_upstream_registry',
+                            url: 'https://registry-1.docker.io/v2',
+                        },
+                    },
+                },
+                labels: { 'wud.image.name': 'caddy' },
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:abc',
+                Architecture: 'amd64',
+                Os: 'linux',
+                RepoTags: ['caddy-porkbun:2.9.1-alpine'],
+            });
+            mockParse
+                // validity check of the declared upstream (cache check)
+                .mockReturnValueOnce({ path: 'caddy' })
+                // re-evaluation: container image + upstream image
+                .mockReturnValueOnce({
+                    path: 'caddy-porkbun',
+                    tag: '2.9.1-alpine',
+                })
+                .mockReturnValueOnce({ path: 'caddy' });
+
+            const result = await docker.addImageDetailsToContainer({
+                Id: '123',
+                Image: 'caddy-porkbun:2.9.1-alpine',
+                Names: ['/caddy'],
+                State: 'running',
+                Labels: { 'wud.image.name': 'caddy' },
+            });
+
+            expect(mockImage.inspect).toHaveBeenCalled();
+            expect(docker.log.info).toHaveBeenCalledWith(
+                expect.stringContaining(
+                    'upstream registry (deleted_upstream_registry) is no longer registered',
+                ),
+            );
+            expect(result.image.upstream.registry.name).toBe('hub');
         });
     });
 });

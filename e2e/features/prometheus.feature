@@ -30,7 +30,7 @@ Feature: Prometheus exposure
       | ghcr_radarr              | ghcr.private | https://ghcr.io/v2                                      | linuxserver/radarr           | 1.0.0.1-ls1       | \d+\.\d+\.\d+\.\d+-ls\d+ | true            |
       | hub_alpine_latest        | hub.public   | https://registry-1.docker.io/v2                         | library/alpine               | latest            | latest             | false           |
       # homeassistant/home-assistant follows a date-based scheme; assert the shape.
-      | hub_homeassistant_202161 | hub.public   | https://registry-1.docker.io/v2                         | homeassistant/home-assistant | 2021.6.1          | \d{4}\.\d+\.\d+     | false           |
+      | hub_homeassistant_202161 | hub.public   | https://registry-1.docker.io/v2                         | homeassistant/home-assistant | 2021.6.1          | \d{4}\.\d+\.\d+     | true            |
       | hub_nginx_latest         | hub.public   | https://registry-1.docker.io/v2                         | library/nginx                | latest            | latest             | true            |
       | lscr_radarr              | lscr.private | https://lscr.io/v2                                      | linuxserver/radarr           | 1.0.0.1-ls1       | \d+\.\d+\.\d+\.\d+-ls\d+ | true            |
       | quay_prometheus          | quay.public  | https://quay.io/v2                                      | prometheus/prometheus        | v2.52.0           | v\d+\.\d+\.\d+   | true            |

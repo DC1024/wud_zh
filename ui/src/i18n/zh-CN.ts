@@ -151,6 +151,28 @@ export default {
     sourceCodeLower: "源代码",
     source: "源码",
     viewReleaseNotes: "查看 {version} 的发布说明",
+    // 上游 9.10.1：跟随上游镜像的本地构建镜像只能重建，不能拉取
+    sameVersionRebuilt: "同版本重建",
+    versionWithValue: "版本：{version}",
+    rebuildTitle: "重建容器",
+    rebuild: "重建",
+    rebuildNow: "立即重建",
+    rebuildFromUpstream: "从新的上游版本重建",
+    overrideCooldownAndRebuild: "跳过冷却并重建",
+    overrideCooldownAmpRebuild: "跳过冷却并重建",
+    // 上游 9.10.1 批量更新（选择栏 + 对话框）
+    selectedCount: "已选择 {n} 个",
+    updateSelected: "更新所选",
+    addStacksHint: "同时选择同一栈内其他 {n} 个可更新容器",
+    addRestOf: "添加同一栈的其余容器",
+    clearSelection: "清空选择",
+    batchTitle: "更新 {n} 个容器",
+    batchStackHint: "同一栈内的容器会一起交给触发器，因此一次只重写并重建一次 compose 栈。",
+    batchNoCommandTrigger:
+      "所选容器没有共用的命令触发器。其中部分容器运行的是跟随上游镜像的本地构建镜像，因此已排除拉取型触发器（docker、dockercompose、nomad）：请配置运行你构建流程的命令触发器，或取消选择这些容器。",
+    batchNoUpdateTrigger:
+      "所选容器没有共用的更新触发器（docker、dockercompose、command、nomad）。请选择共用同一触发器的容器，或逐个更新。",
+    batchUpdateOk: "已为 {n} 个容器触发更新",
   },
   home: {
     brand: "What's Up Docker?",
@@ -236,6 +258,14 @@ export default {
     digest: "摘要",
     kind: "更新类型",
     none: "无可用更新",
+    rebuildRequiredTitle: "需要重建",
+    rebuildRequiredText:
+      "该容器运行的是跟随上游 {name}:{tag} 的本地构建镜像。请基于 {name}:{target} 重建以应用更新；直接拉取上游镜像会丢掉本地构建内容。",
+    rebuildUpstreamPrefix: "该容器运行的是跟随上游镜像的本地构建镜像",
+    rebuildUpstreamMiddle: "。它不能通过拉取更新：请基于",
+    rebuildUpstreamSuffix: " 重建。此处不提供拉取型触发器（docker、dockercompose、nomad）。",
+    noCommandTriggerForRebuild:
+      "该容器未配置命令触发器。请自行基于 {target} 重建镜像，或配置一个执行你构建流程的命令触发器。",
   },
   common: {
     copied: "{kind} 已复制到剪贴板",
@@ -524,6 +554,17 @@ export default {
     copyFailed: "无法复制到剪贴板",
     tokenRevoked: "令牌 {name} 已吊销",
     tokenRevokeError: "吊销令牌失败",
+    alsoRevokeTokens: "同时吊销我的全部 API 令牌",
+    passwordSignsOutSessions: "修改密码会自动退出其他所有已登录会话。",
+    activeSessions: "活跃会话",
+    activeSessionsHint: "退出其他所有浏览器和设备，同时保留当前会话。",
+    signOutOtherSessions: "退出其他会话",
+    signOutOtherSessionsConfirm:
+      "确定要退出其他所有活跃会话吗？当前浏览器的会话将保持登录。",
+    signOutOthers: "退出其他会话",
+    sessionsRevoked: "已退出其他 {n} 个会话",
+    sessionsRevokedAll: "已退出其他所有会话",
+    sessionsRevokeError: "退出其他会话失败",
   },
   users: {
     title: "用户管理",
@@ -563,6 +604,15 @@ export default {
     updateError: "更新用户失败",
     deleted: "用户 {name} 删除成功",
     deleteError: "删除用户失败",
+    revokeTokensTooltip: "吊销全部 API 令牌",
+    revokeAllTokens: "吊销该用户的全部 API 令牌",
+    revokeTokensTitle: "吊销 API 令牌",
+    revokeTokensConfirmPrefix: "确定要吊销用户 ",
+    revokeTokensConfirmSuffix: " 的全部 API 令牌吗？使用其令牌的集成会立即失去访问权限。",
+    revokeAll: "全部吊销",
+    tokensRevoked: "已为用户 {name} 吊销 {n} 个 API 令牌",
+    noTokensToRevoke: "用户 {name} 没有可吊销的 API 令牌",
+    tokensRevokeError: "吊销用户 API 令牌失败",
   },
   auth: {
     title: "认证方式",

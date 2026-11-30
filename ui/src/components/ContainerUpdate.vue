@@ -23,8 +23,28 @@
           prepend-icon="mdi-lightning-bolt"
           @click="$emit('override-cooldown')"
         >
-          {{ $t('containers.updateNow') }}
+          {{ upstream ? $t('containers.rebuildNow') : $t('containers.updateNow') }}
         </v-btn>
+      </div>
+    </v-alert>
+
+    <v-alert
+      v-if="upstream && (updateAvailable || isCoolingDown)"
+      color="info"
+      variant="tonal"
+      density="compact"
+      icon="mdi-source-branch"
+      class="mb-3"
+    >
+      <div class="font-weight-medium">{{ $t('update.rebuildRequiredTitle') }}</div>
+      <div class="text-caption">
+        {{
+          $t('update.rebuildRequiredText', {
+            name: upstream.name,
+            tag: upstream.tag,
+            target: result?.tag,
+          })
+        }}
       </div>
     </v-alert>
 
@@ -187,6 +207,11 @@ export default defineComponent({
     },
     snoozedUntil: {
       type: Number,
+      default: null,
+    },
+    // Upstream image tracked by a locally built container (image.upstream)
+    upstream: {
+      type: Object,
       default: null,
     },
   },
