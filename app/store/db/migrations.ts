@@ -212,6 +212,13 @@ export const migrations: Migration[] = [
         ],
     },
     {
+        id: 9,
+        name: '0009_result_preloaded',
+        sql: [
+            `ALTER TABLE container_results_history ADD COLUMN preloaded INTEGER;`,
+        ],
+    },
+    {
         // Fork-owned migration. Parked at 9005 (not 5..8) so it can never
         // occupy an id upstream is about to use; see FORK_MIGRATION_ID_BASE.
         id: 9005,

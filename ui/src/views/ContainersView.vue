@@ -286,6 +286,7 @@
                           class="ml-1"
                           :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
                           target="_blank"
+                          rel="noopener noreferrer"
                           v-bind="props"
                           @click.stop
                           :aria-label="$t('containers.viewReleaseNotes', { version: getNewVersion(item.raw || item) })"
@@ -353,86 +354,113 @@
             </template>
 
             <template #[`item.actions`]="{ item }">
-              <v-menu location="bottom end">
-                <template v-slot:activator="{ props }">
-                  <v-btn
-                    icon="mdi-dots-vertical"
-                    variant="text"
-                    size="small"
-                    v-bind="props"
-                    @click.stop
-                    :aria-label="$t('containers.actions')"
-                  />
-                </template>
-                <v-list density="compact">
-                  <v-list-item
-                    v-if="((item.raw ? item.raw.updateAvailable : item.updateAvailable) || (item.raw ? item.raw.isCoolingDown : item.isCoolingDown)) && canWrite"
-                    :prepend-icon="(item.raw || item).image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
-                    :title="
-                      (item.raw || item).image?.upstream
-                        ? (item.raw || item).isCoolingDown
-                          ? $t('containers.overrideCooldownAmpRebuild')
-                          : $t('containers.rebuildTitle')
-                        : (item.raw || item).isCoolingDown
-                          ? $t('containers.overrideCooldownAmpUpdate')
-                          : $t('containers.updateTitle')
-                    "
-                    class="text-primary"
-                    @click.stop="openUpdateDialog(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && canWrite"
-                    prepend-icon="mdi-bell-sleep"
-                    :title="$t('containers.snoozeUpdate')"
-                    @click.stop="openSnoozeDialog(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="((item.raw ? item.raw.isSnoozed : item.isSnoozed) || (item.raw ? item.raw.snoozedVersion : item.snoozedVersion)) && canWrite"
-                    prepend-icon="mdi-bell-ring"
-                    :title="$t('containers.unsnoozeUpdate')"
-                    @click.stop="executeUnsnooze(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
-                    prepend-icon="mdi-book-open-page-variant"
-                    :title="$t('containers.documentation')"
-                    :href="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && ((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
-                    prepend-icon="mdi-history"
-                    :title="$t('containers.releaseNotesTag', { tag: getNewVersion(item.raw || item) })"
-                    :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-else-if="item.raw ? item.raw.changelogUrl : item.changelogUrl"
-                    prepend-icon="mdi-history"
-                    :title="$t('containers.changelog')"
-                    :href="item.raw ? item.raw.changelogUrl : item.changelogUrl"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="item.raw ? item.raw.upstreamUrl : item.upstreamUrl"
-                    prepend-icon="mdi-code-tags"
-                    :title="$t('containers.sourceCodeLower')"
-                    :href="item.raw ? item.raw.upstreamUrl : item.upstreamUrl"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="deleteEnabled && canWrite"
-                    prepend-icon="mdi-delete"
-                    :title="$t('containers.deleteContainer')"
-                    class="text-error"
-                    @click.stop="confirmDelete(item.raw || item)"
-                  />
-                </v-list>
-              </v-menu>
+              <div class="d-inline-flex align-center justify-end flex-nowrap">
+                <v-tooltip
+                  v-if="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                  location="bottom"
+                >
+                  <template v-slot:activator="{ props }">
+                    <v-btn
+                      icon="mdi-code-tags"
+                      variant="text"
+                      size="small"
+                      class="source-link-btn"
+                      :href="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="source-link-btn"
+                      :aria-label="$t('containers.viewSourceCode', { name: (item.raw || item).displayName || (item.raw || item).name })"
+                      v-bind="props"
+                      @click.stop
+                    />
+                  </template>
+                  <span>{{ getUpstreamTooltip((item.raw || item).upstreamUrl) }}</span>
+                </v-tooltip>
+                <v-menu location="bottom end">
+                  <template v-slot:activator="{ props }">
+                    <v-btn
+                      icon="mdi-dots-vertical"
+                      variant="text"
+                      size="small"
+                      v-bind="props"
+                      @click.stop
+                      :aria-label="$t('containers.actions')"
+                    />
+                  </template>
+                  <v-list density="compact">
+                    <v-list-item
+                      v-if="((item.raw ? item.raw.updateAvailable : item.updateAvailable) || (item.raw ? item.raw.isCoolingDown : item.isCoolingDown)) && canWrite"
+                      :prepend-icon="(item.raw || item).image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
+                      :title="
+                        (item.raw || item).image?.upstream
+                          ? (item.raw || item).isCoolingDown
+                            ? $t('containers.overrideCooldownAmpRebuild')
+                            : $t('containers.rebuildTitle')
+                          : (item.raw || item).isCoolingDown
+                            ? $t('containers.overrideCooldownAmpUpdate')
+                            : $t('containers.updateTitle')
+                      "
+                      class="text-primary"
+                      @click.stop="openUpdateDialog(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && canWrite"
+                      prepend-icon="mdi-bell-sleep"
+                      :title="$t('containers.snoozeUpdate')"
+                      @click.stop="openSnoozeDialog(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="((item.raw ? item.raw.isSnoozed : item.isSnoozed) || (item.raw ? item.raw.snoozedVersion : item.snoozedVersion)) && canWrite"
+                      prepend-icon="mdi-bell-ring"
+                      :title="$t('containers.unsnoozeUpdate')"
+                      @click.stop="executeUnsnooze(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
+                      prepend-icon="mdi-book-open-page-variant"
+                      :title="$t('containers.documentation')"
+                      :href="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && ((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
+                      prepend-icon="mdi-history"
+                      :title="$t('containers.releaseNotesTag', { tag: getNewVersion(item.raw || item) })"
+                      :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-else-if="item.raw ? item.raw.changelogUrl : item.changelogUrl"
+                      prepend-icon="mdi-history"
+                      :title="$t('containers.changelog')"
+                      :href="item.raw ? item.raw.changelogUrl : item.changelogUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      prepend-icon="mdi-code-tags"
+                      :title="$t('containers.sourceCodeLower')"
+                      :href="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="deleteEnabled && canWrite"
+                      prepend-icon="mdi-delete"
+                      :title="$t('containers.deleteContainer')"
+                      class="text-error"
+                      @click.stop="confirmDelete(item.raw || item)"
+                    />
+                  </v-list>
+                </v-menu>
+              </div>
             </template>
 
             <template v-slot:no-data>
@@ -538,131 +566,185 @@
       elevation="16"
     >
       <template v-if="selectedContainer">
-        <!-- Drawer Header -->
-        <v-toolbar flat color="surface" class="border-b px-2">
-          <div class="d-flex align-center overflow-hidden mr-2" style="flex: 1">
-            <IconRenderer
-              :icon="selectedContainer.displayIcon || 'mdi:docker'"
-              :size="26"
-              class="mr-3 flex-shrink-0"
-            />
-            <div class="text-truncate">
-              <div class="text-subtitle-1 font-weight-bold text-truncate">
-                {{ selectedContainer.displayName || selectedContainer.name }}
-              </div>
-              <div class="text-caption text-grey text-truncate">
-                {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
-                <template v-if="selectedContainer.stack">
-                  &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
-                </template>
+        <div class="d-flex flex-column h-100">
+          <!-- Drawer Header -->
+          <v-toolbar flat color="surface" class="border-b px-2 flex-shrink-0">
+            <div class="d-flex align-center overflow-hidden mr-2" style="flex: 1">
+              <IconRenderer
+                :icon="selectedContainer.displayIcon || 'mdi:docker'"
+                :size="26"
+                class="mr-3 flex-shrink-0"
+              />
+              <div class="text-truncate">
+                <div class="text-subtitle-1 font-weight-bold text-truncate">
+                  {{ selectedContainer.displayName || selectedContainer.name }}
+                </div>
+                <div class="text-caption text-grey text-truncate">
+                  {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
+                  <template v-if="selectedContainer.stack">
+                    &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
+                  </template>
+                </div>
               </div>
             </div>
+            <v-btn
+              v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
+              :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
+              :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
+              variant="text"
+              size="small"
+              class="mr-1"
+              @click="openUpdateDialog(selectedContainer)"
+              :title="selectedContainer.isCoolingDown ? (selectedContainer.image?.upstream ? $t('containers.overrideCooldownAndRebuild') : $t('containers.overrideCooldownAndUpdate')) : selectedContainer.image?.upstream ? $t('containers.rebuildFromUpstream') : $t('containers.updateTitle')"
+            ></v-btn>
+            <v-btn
+              v-if="selectedContainer.updateAvailable && canWrite"
+              icon="mdi-bell-sleep"
+              color="warning"
+              variant="text"
+              size="small"
+              class="mr-1"
+              @click="openSnoozeDialog(selectedContainer)"
+              :title="$t('containers.snoozeUpdate')"
+            ></v-btn>
+            <v-btn
+              v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
+              icon="mdi-bell-ring"
+              color="primary"
+              variant="text"
+              size="small"
+              class="mr-1"
+              @click="executeUnsnooze(selectedContainer)"
+              :title="$t('containers.unsnoozeUpdate')"
+            ></v-btn>
+            <v-btn
+              v-if="deleteEnabled && canWrite"
+              icon="mdi-delete"
+              color="error"
+              variant="text"
+              size="small"
+              class="mr-1"
+              @click="confirmDelete(selectedContainer)"
+              :title="$t('containers.deleteContainer')"
+            ></v-btn>
+            <v-btn icon="mdi-close" variant="text" size="small" @click="drawerOpen = false" :title="$t('containers.closeDetails')"></v-btn>
+          </v-toolbar>
+
+          <!-- Contextual Quick-Links Strip -->
+          <div
+            v-if="hasSelectedContainerLinks"
+            class="px-4 py-2 bg-surface border-b d-flex align-center flex-wrap ga-2 flex-shrink-0"
+            data-testid="drawer-quick-links"
+          >
+            <v-tooltip v-if="selectedContainerUpstreamUrl" location="bottom">
+              <template v-slot:activator="{ props }">
+                <v-btn
+                  variant="tonal"
+                  color="primary"
+                  size="small"
+                  density="comfortable"
+                  prepend-icon="mdi-code-tags"
+                  append-icon="mdi-open-in-new"
+                  class="text-none font-weight-medium"
+                  data-testid="drawer-source-link"
+                  :href="selectedContainerUpstreamUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  v-bind="props"
+                >
+                  {{ $t('containers.source') }}
+                </v-btn>
+              </template>
+              <span>{{ getUpstreamTooltip(selectedContainerUpstreamUrl) }}</span>
+            </v-tooltip>
+            <v-btn
+              v-if="selectedContainerChangelogUrl"
+              variant="tonal"
+              color="secondary"
+              size="small"
+              density="comfortable"
+              prepend-icon="mdi-history"
+              append-icon="mdi-open-in-new"
+              class="text-none font-weight-medium"
+              data-testid="drawer-changelog-link"
+              :href="selectedContainerChangelogUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {{ selectedContainer.updateAvailable ? $t('containers.releaseNotes') : $t('containers.changelog') }}
+            </v-btn>
+            <v-btn
+              v-if="selectedContainerDocUrl"
+              variant="tonal"
+              color="secondary"
+              size="small"
+              density="comfortable"
+              prepend-icon="mdi-book-open-page-variant"
+              append-icon="mdi-open-in-new"
+              class="text-none font-weight-medium"
+              data-testid="drawer-docs-link"
+              :href="selectedContainerDocUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {{ $t('containers.docs') }}
+            </v-btn>
           </div>
-          <v-btn
-            v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
-            :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
-            :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="openUpdateDialog(selectedContainer)"
-            :title="
-              selectedContainer.isCoolingDown
-                ? selectedContainer.image?.upstream
-                  ? $t('containers.overrideCooldownAndRebuild')
-                  : $t('containers.overrideCooldownAndUpdate')
-                : selectedContainer.image?.upstream
-                  ? $t('containers.rebuildFromUpstream')
-                  : $t('containers.updateTitle')
-            "
-          ></v-btn>
-          <v-btn
-            v-if="selectedContainer.updateAvailable && canWrite"
-            icon="mdi-bell-sleep"
-            color="warning"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="openSnoozeDialog(selectedContainer)"
-            :title="$t('containers.snoozeUpdate')"
-          ></v-btn>
-          <v-btn
-            v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
-            icon="mdi-bell-ring"
-            color="primary"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="executeUnsnooze(selectedContainer)"
-            :title="$t('containers.unsnoozeUpdate')"
-          ></v-btn>
-          <v-btn
-            v-if="deleteEnabled && canWrite"
-            icon="mdi-delete"
-            color="error"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="confirmDelete(selectedContainer)"
-            :title="$t('containers.deleteContainer')"
-          ></v-btn>
-          <v-btn icon="mdi-close" variant="text" size="small" @click="drawerOpen = false" :title="$t('containers.closeDetails')"></v-btn>
-        </v-toolbar>
+          <!-- Drawer Content Tabs -->
+          <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="border-b px-2 bg-surface flex-shrink-0">
+            <v-tab value="update" v-if="selectedContainer.result">
+              <v-icon start size="small">mdi-package-down</v-icon> {{ $t('containers.tabUpdate') }}
+            </v-tab>
+            <v-tab value="triggers">
+              <v-icon start size="small">mdi-bell-ring</v-icon> {{ $t('containers.tabTriggers') }}
+            </v-tab>
+            <v-tab value="image">
+              <v-icon start size="small">mdi-package-variant-closed</v-icon> {{ $t('containers.tabImage') }}
+            </v-tab>
+            <v-tab value="container">
+              <IconRenderer :icon="selectedContainer.displayIcon || 'mdi:docker'" :size="16" :margin-right="4" /> {{ $t('containers.tabContainer') }}
+            </v-tab>
+            <v-tab value="error" v-if="selectedContainer.error">
+              <v-icon start size="small" color="error">mdi-alert</v-icon> {{ $t('containers.tabError') }}
+            </v-tab>
+          </v-tabs>
 
-        <!-- Drawer Content Tabs -->
-        <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="border-b px-2 bg-surface">
-          <v-tab value="update" v-if="selectedContainer.result">
-            <v-icon start size="small">mdi-package-down</v-icon> {{ $t('containers.tabUpdate') }}
-          </v-tab>
-          <v-tab value="triggers">
-            <v-icon start size="small">mdi-bell-ring</v-icon> {{ $t('containers.tabTriggers') }}
-          </v-tab>
-          <v-tab value="image">
-            <v-icon start size="small">mdi-package-variant-closed</v-icon> {{ $t('containers.tabImage') }}
-          </v-tab>
-          <v-tab value="container">
-            <IconRenderer :icon="selectedContainer.displayIcon || 'mdi:docker'" :size="16" :margin-right="4" /> {{ $t('containers.tabContainer') }}
-          </v-tab>
-          <v-tab value="error" v-if="selectedContainer.error">
-            <v-icon start size="small" color="error">mdi-alert</v-icon> {{ $t('containers.tabError') }}
-          </v-tab>
-        </v-tabs>
-
-        <!-- Drawer Tab Windows -->
-        <div class="pa-4 flex-grow-1 overflow-y-auto" style="max-height: calc(100vh - 104px);">
-          <v-window v-model="drawerTab">
-            <v-window-item value="update" v-if="selectedContainer.result">
-              <container-update
-                :result="selectedContainer.result"
-                :semver="selectedContainer.image?.tag?.semver"
-                :update-kind="selectedContainer.updateKind"
-                :update-available="selectedContainer.updateAvailable"
-                :is-cooling-down="selectedContainer.isCoolingDown"
-                :cooling-down-until="selectedContainer.coolingDownUntil"
-                :is-snoozed="selectedContainer.isSnoozed"
-                :snoozed-version="selectedContainer.snoozedVersion"
-                :snoozed-until="selectedContainer.snoozedUntil"
-                :upstream="selectedContainer.image?.upstream"
-                :can-write="canWrite"
-                @override-cooldown="openUpdateDialog(selectedContainer)"
-              />
-            </v-window-item>
-            <v-window-item value="triggers">
-              <container-triggers
-                :key="selectedContainer.id"
-                :container="selectedContainer"
-              />
-            </v-window-item>
-            <v-window-item value="image">
-              <container-image :image="selectedContainer.image" />
-            </v-window-item>
-            <v-window-item value="container">
-              <container-detail :container="selectedContainer" />
-            </v-window-item>
-            <v-window-item value="error" v-if="selectedContainer.error">
-              <container-error :error="selectedContainer.error" />
-            </v-window-item>
-          </v-window>
+          <!-- Drawer Tab Windows -->
+          <div class="pa-4 flex-grow-1 overflow-y-auto">
+            <v-window v-model="drawerTab">
+              <v-window-item value="update" v-if="selectedContainer.result">
+                <container-update
+                  :result="selectedContainer.result"
+                  :semver="selectedContainer.image?.tag?.semver"
+                  :update-kind="selectedContainer.updateKind"
+                  :update-available="selectedContainer.updateAvailable"
+                  :is-cooling-down="selectedContainer.isCoolingDown"
+                  :cooling-down-until="selectedContainer.coolingDownUntil"
+                  :is-snoozed="selectedContainer.isSnoozed"
+                  :snoozed-version="selectedContainer.snoozedVersion"
+                  :snoozed-until="selectedContainer.snoozedUntil"
+                  :upstream="selectedContainer.image?.upstream"
+                  :can-write="canWrite"
+                  @override-cooldown="openUpdateDialog(selectedContainer)"
+                />
+              </v-window-item>
+              <v-window-item value="triggers">
+                <container-triggers
+                  :key="selectedContainer.id"
+                  :container="selectedContainer"
+                />
+              </v-window-item>
+              <v-window-item value="image">
+                <container-image :image="selectedContainer.image" />
+              </v-window-item>
+              <v-window-item value="container">
+                <container-detail :container="selectedContainer" />
+              </v-window-item>
+              <v-window-item value="error" v-if="selectedContainer.error">
+                <container-error :error="selectedContainer.error" />
+              </v-window-item>
+            </v-window>
+          </div>
         </div>
       </template>
     </v-navigation-drawer>
@@ -1032,6 +1114,29 @@ export default defineComponent({
       const selected = new Set(this.selectedIds);
       return this.containers.filter((c: any) => selected.has(c.id) && this.isSelectable(c));
     },
+    selectedContainerUpstreamUrl(): string | undefined {
+      return this.getSafeExternalUrl(this.selectedContainer?.upstreamUrl);
+    },
+    selectedContainerChangelogUrl(): string | undefined {
+      if (!this.selectedContainer) return undefined;
+      const raw = this.selectedContainer.updateAvailable
+        ? this.selectedContainer.result?.changelogUrl || this.selectedContainer.changelogUrl
+        : this.selectedContainer.changelogUrl;
+      return this.getSafeExternalUrl(raw);
+    },
+    selectedContainerDocUrl(): string | undefined {
+      if (!this.selectedContainer) return undefined;
+      return this.getSafeExternalUrl(
+        this.selectedContainer.documentationUrl || this.selectedContainer.link,
+      );
+    },
+    hasSelectedContainerLinks(): boolean {
+      return Boolean(
+        this.selectedContainerUpstreamUrl ||
+        this.selectedContainerChangelogUrl ||
+        this.selectedContainerDocUrl,
+      );
+    },
     selectedStacks(): string[] {
       return [...new Set(this.selectedContainers.map((c: any) => c.stack).filter(Boolean))] as string[];
     },
@@ -1103,6 +1208,38 @@ export default defineComponent({
 
   methods: {
     getRegistryProviderIcon,
+
+    getSafeExternalUrl(raw?: string): string | undefined {
+      if (!raw || typeof raw !== "string") return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return undefined;
+        }
+        return parsed.href;
+      } catch {
+        return undefined;
+      }
+    },
+
+    getUpstreamTooltip(url?: string): string {
+      const fallback = this.$t("containers.sourceCodeLower") as string;
+      const safeUrl = this.getSafeExternalUrl(url);
+      if (!safeUrl) return fallback;
+      try {
+        const parsed = new URL(safeUrl);
+        const path = parsed.pathname.replace(/\/+$/, "");
+        const truncatedPath = path.length > 48 ? `${path.slice(0, 47)}…` : path;
+        const target = `${parsed.host}${truncatedPath}`;
+        return target
+          ? (this.$t("containers.sourceCodeWithTarget", { target }) as string)
+          : fallback;
+      } catch {
+        return fallback;
+      }
+    },
 
     openContainerDrawer(container: any) {
       this.selectedContainer = container;
@@ -1600,6 +1737,16 @@ export default defineComponent({
 .known-unwatched-row:hover {
   opacity: 1;
   background-color: rgba(var(--v-theme-primary), 0.04);
+}
+
+.source-link-btn {
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  transition: color 0.15s ease;
+}
+
+.source-link-btn:hover,
+.source-link-btn:focus-visible {
+  color: rgb(var(--v-theme-primary));
 }
 
 .version-subtext {

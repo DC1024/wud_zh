@@ -152,6 +152,8 @@ export default {
     sourceCodeLower: "源代码",
     source: "源码",
     viewReleaseNotes: "查看 {version} 的发布说明",
+    viewSourceCode: "查看 {name} 的源代码",
+    sourceCodeWithTarget: "源代码 · {target}",
     // 上游 9.10.1：跟随上游镜像的本地构建镜像只能重建，不能拉取
     sameVersionRebuilt: "同版本重建",
     versionWithValue: "版本：{version}",

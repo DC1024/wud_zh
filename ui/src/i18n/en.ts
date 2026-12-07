@@ -159,6 +159,10 @@ export default {
     sourceCodeLower: "Source code",
     source: "Source",
     viewReleaseNotes: "View release notes for {version}",
+    // Upstream 9.10.1 -> post-9.10.1 (#1638): row-level source link + tooltip.
+    // Values kept verbatim against the upstream template literals.
+    viewSourceCode: "View source code for {name}",
+    sourceCodeWithTarget: "Source code · {target}",
     // Upstream 9.10.1: locally built images that track an upstream image must be
     // rebuilt, not pulled. Values kept verbatim from the upstream templates.
     sameVersionRebuilt: "Same version rebuilt",

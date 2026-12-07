@@ -71,11 +71,11 @@ describe('fork migration id isolation', () => {
         const upstreamRange = migrations.filter(
             (m) => m.id >= 0 && m.id < 1000,
         );
-        // Upstream now occupies 0..8 (0007_image_upstream and
-        // 0008_user_oidc_identity landed in 9.10.0); keep this list in sync
-        // when upstream adds ids.
+        // Upstream now occupies 0..9 (0007_image_upstream and
+        // 0008_user_oidc_identity landed in 9.10.0, 0009_result_preloaded in
+        // the post-9.10.1 batch); keep this list in sync when upstream adds ids.
         expect(upstreamRange.map((m) => m.id)).toEqual([
-            0, 1, 2, 3, 4, 5, 6, 7, 8,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
         ]);
     });
 
@@ -142,10 +142,10 @@ describe('upgrade from a legacy fork database', () => {
     test('leaves an upstream row on id 5 alone when one already exists', () => {
         const db = freshDb();
         runMigrations(db);
-        // Upstream owns ids 5..8 out of the box; add an unrelated higher row
-        // too. Use id 9 so it cannot collide with upstream's real migrations.
+        // Upstream owns ids 5..9 out of the box; add an unrelated higher row
+        // too. Use id 10 so it cannot collide with upstream's real migrations.
         db.prepare(
-            "INSERT INTO __wud_migrations (id, name) VALUES (9, '0009_upstream_other')",
+            "INSERT INTO __wud_migrations (id, name) VALUES (10, '0010_upstream_other')",
         ).run();
 
         runMigrations(db);
@@ -156,7 +156,7 @@ describe('upgrade from a legacy fork database', () => {
             '0005_image_and_result_version',
         );
         // Unrelated rows are never touched.
-        expect(rows.find((r) => r.id === 9)?.name).toBe('0009_upstream_other');
+        expect(rows.find((r) => r.id === 10)?.name).toBe('0010_upstream_other');
         // Our fork migration lives under its own id.
         expect(rows.find((r) => r.id === FORK_ID)?.name).toBe(
             '9005_watched_containers',
