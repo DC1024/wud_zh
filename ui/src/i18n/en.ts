@@ -27,6 +27,14 @@ export default {
     languageSwitch: "Switch language",
     langZh: "中文",
     langEn: "English",
+    // Upstream post-9.10.1 (#1622 system theme): side-menu theme toggle.
+    theme: "Theme",
+    light: "Light",
+    dark: "Dark",
+    system: "System",
+    lightTheme: "Light theme",
+    darkTheme: "Dark theme",
+    systemTheme: "System theme",
   },
   route: {
     home: "Home",
@@ -188,6 +196,17 @@ export default {
     batchNoUpdateTrigger:
       "No update trigger (docker, dockercompose, command, nomad) is configured for all the selected containers. Select containers that share a trigger, or update them one by one.",
     batchUpdateOk: "Update triggered successfully for {n} container{s}",
+    // Upstream post-9.10.1 (#1629 compact mobile cards): compact summary + drawer.
+    // Values kept verbatim against the upstream templates and specs.
+    actionsFor: "Actions for {name}",
+    details: "Details",
+    detailsFor: "Details for {name}",
+    installedLabel: "Installed:",
+    availableLabel: "Available:",
+    upstream: "Upstream",
+    updatesRequireRebuild: "Updates require a rebuild",
+    updateType: "Update type",
+    newDigest: "New digest",
   },
   home: {
     brand: "What's Up Docker?",
@@ -248,6 +267,9 @@ export default {
     refreshed: "All containers refreshed",
     watchStarted: "Watch started. Live updates enabled.",
     refreshError: "Error when trying to refresh all containers ({msg})",
+    // Upstream post-9.10.1 (#1629): compact toolbar filter panel.
+    filters: "Filters",
+    activeSuffix: "(active)",
   },
   triggers: {
     none: "No triggers associated to the container",
@@ -571,6 +593,8 @@ export default {
     exp1y: "1 year",
     themeSaved: "Theme preference saved",
     themeSaveError: "Failed to save theme preference",
+    // Upstream post-9.10.1 (#1622): verbatim from the upstream radio label.
+    systemThemeFollowDevice: "System theme (follow device setting)",
     loadError: "Failed to load profile",
     passwordUpdated: "Password updated successfully",
     passwordUpdateError: "Failed to update password",

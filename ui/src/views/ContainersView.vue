@@ -1,5 +1,5 @@
 <template>
-  <v-container fluid class="pa-4">
+  <v-container fluid :class="compact ? 'pa-2' : 'pa-4'">
     <v-card class="border" elevation="0" rounded="lg">
       <container-filter
         :registries="registries"
@@ -17,7 +17,9 @@
         :groupLabels="allContainerLabels"
         :total-count="containers.length"
         :filtered-count="containersFiltered.length"
+        :update-count="updateCount"
         :can-write="canWrite"
+        :compact="compact"
         @registry-changed="onRegistryChanged"
         @watcher-changed="onWatcherChanged"
         @stack-changed="onStackChanged"
@@ -88,12 +90,15 @@
         :show-select="canWrite"
         :item-selectable="isSelectable"
         :headers="headers"
+        :row-props="compact ? { role: 'row' } : undefined"
         :items="containersFiltered"
         item-value="id"
         :group-by="groupBy"
         page-by="auto"
         hover
+        :mobile="false"
         class="bg-surface"
+        :class="{ 'compact-containers': compact, 'compact-selectable': compact && canWrite }"
         @click:row="onRowClick"
       >
         <template #group-header="{ item, columns, toggleGroup, isGroupOpen }">
@@ -175,7 +180,22 @@
             </template>
 
             <template #[`item.displayName`]="{ item }">
-              <div class="d-flex align-center font-weight-medium">
+              <container-compact-summary
+                v-if="compact"
+                :name="(item.raw || item).displayName || (item.raw || item).name"
+                :icon="(item.raw || item).displayIcon"
+                :installed="getCurrentVersion(item.raw || item)"
+                :available="(item.raw || item).updateAvailable ? getFormattedNewVersion(item.raw || item) : undefined"
+                :update-color="getNewVersionClass(item.raw || item)"
+                :status="getCompactStatus(item.raw || item)"
+                :watcher="(item.raw || item).watcher"
+                :registry="(item.raw || item).image?.registry?.name"
+                :stack="(item.raw || item).stack"
+                :upstream="(item.raw || item).image?.upstream"
+                :release-notes="((item.raw || item).updateAvailable && (item.raw || item).result?.changelogUrl) || (item.raw || item).changelogUrl"
+                @open="openContainerDrawer(item.raw || item)"
+              />
+              <div v-else class="d-flex align-center font-weight-medium">
                 <IconRenderer
                   :icon="(item.raw ? item.raw.displayIcon : item.displayIcon) || 'mdi:docker'"
                   :size="20"
@@ -354,9 +374,9 @@
             </template>
 
             <template #[`item.actions`]="{ item }">
-              <div class="d-inline-flex align-center justify-end flex-nowrap">
+              <div :class="compact ? 'compact-action-group' : 'd-inline-flex align-center justify-end flex-nowrap'">
                 <v-tooltip
-                  v-if="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                  v-if="!compact && getSafeExternalUrl((item.raw || item).upstreamUrl)"
                   location="bottom"
                 >
                   <template v-slot:activator="{ props }">
@@ -384,7 +404,7 @@
                       size="small"
                       v-bind="props"
                       @click.stop
-                      :aria-label="$t('containers.actions')"
+                      :aria-label="compact ? $t('containers.actionsFor', { name: (item.raw || item).displayName || (item.raw || item).name }) : $t('containers.actions')"
                     />
                   </template>
                   <v-list density="compact">
@@ -561,25 +581,72 @@
       v-model="drawerOpen"
       location="right"
       temporary
-      :width="640"
+      :width="detailDrawerWidth"
+      :class="{ 'compact-detail-drawer': compact }"
       class="border-s"
       elevation="16"
     >
       <template v-if="selectedContainer">
-        <div class="d-flex flex-column h-100">
+        <div class="detail-shell d-flex flex-column h-100">
           <!-- Drawer Header -->
-          <v-toolbar flat color="surface" class="border-b px-2 flex-shrink-0">
-            <div class="d-flex align-center overflow-hidden mr-2" style="flex: 1">
+          <v-toolbar flat color="surface" class="detail-toolbar border-b px-2 flex-shrink-0">
+            <div class="detail-actions">
+              <v-btn
+                v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
+                :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
+                :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
+                variant="text"
+                size="small"
+                @click="openUpdateDialog(selectedContainer)"
+                :title="selectedContainer.isCoolingDown ? (selectedContainer.image?.upstream ? $t('containers.overrideCooldownAndRebuild') : $t('containers.overrideCooldownAndUpdate')) : selectedContainer.image?.upstream ? $t('containers.rebuildFromUpstream') : $t('containers.updateTitle')"
+              ></v-btn>
+              <v-btn
+                v-if="selectedContainer.updateAvailable && canWrite"
+                icon="mdi-bell-sleep"
+                color="warning"
+                variant="text"
+                size="small"
+                @click="openSnoozeDialog(selectedContainer)"
+                :title="$t('containers.snoozeUpdate')"
+              ></v-btn>
+              <v-btn
+                v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
+                icon="mdi-bell-ring"
+                color="primary"
+                variant="text"
+                size="small"
+                @click="executeUnsnooze(selectedContainer)"
+                :title="$t('containers.unsnoozeUpdate')"
+              ></v-btn>
+              <v-btn
+                v-if="deleteEnabled && canWrite"
+                icon="mdi-delete"
+                color="error"
+                variant="text"
+                size="small"
+                @click="confirmDelete(selectedContainer)"
+                :title="$t('containers.deleteContainer')"
+              ></v-btn>
+              <v-btn
+                icon="mdi-close"
+                variant="text"
+                size="small"
+                @click="drawerOpen = false"
+                :title="$t('containers.closeDetails')"
+              ></v-btn>
+            </div>
+            <div class="detail-heading">
               <IconRenderer
                 :icon="selectedContainer.displayIcon || 'mdi:docker'"
                 :size="26"
-                class="mr-3 flex-shrink-0"
+                class="detail-icon flex-shrink-0"
+                :class="{ 'mr-3': !compact }"
               />
-              <div class="text-truncate">
-                <div class="text-subtitle-1 font-weight-bold text-truncate">
+              <div class="detail-wording" :class="{ 'text-truncate': !compact }">
+                <div class="text-subtitle-1 font-weight-bold" :class="{ 'text-truncate': !compact }">
                   {{ selectedContainer.displayName || selectedContainer.name }}
                 </div>
-                <div class="text-caption text-grey text-truncate">
+                <div class="text-caption text-grey" :class="{ 'text-truncate': !compact }">
                   {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
                   <template v-if="selectedContainer.stack">
                     &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
@@ -587,47 +654,6 @@
                 </div>
               </div>
             </div>
-            <v-btn
-              v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
-              :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
-              :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
-              variant="text"
-              size="small"
-              class="mr-1"
-              @click="openUpdateDialog(selectedContainer)"
-              :title="selectedContainer.isCoolingDown ? (selectedContainer.image?.upstream ? $t('containers.overrideCooldownAndRebuild') : $t('containers.overrideCooldownAndUpdate')) : selectedContainer.image?.upstream ? $t('containers.rebuildFromUpstream') : $t('containers.updateTitle')"
-            ></v-btn>
-            <v-btn
-              v-if="selectedContainer.updateAvailable && canWrite"
-              icon="mdi-bell-sleep"
-              color="warning"
-              variant="text"
-              size="small"
-              class="mr-1"
-              @click="openSnoozeDialog(selectedContainer)"
-              :title="$t('containers.snoozeUpdate')"
-            ></v-btn>
-            <v-btn
-              v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
-              icon="mdi-bell-ring"
-              color="primary"
-              variant="text"
-              size="small"
-              class="mr-1"
-              @click="executeUnsnooze(selectedContainer)"
-              :title="$t('containers.unsnoozeUpdate')"
-            ></v-btn>
-            <v-btn
-              v-if="deleteEnabled && canWrite"
-              icon="mdi-delete"
-              color="error"
-              variant="text"
-              size="small"
-              class="mr-1"
-              @click="confirmDelete(selectedContainer)"
-              :title="$t('containers.deleteContainer')"
-            ></v-btn>
-            <v-btn icon="mdi-close" variant="text" size="small" @click="drawerOpen = false" :title="$t('containers.closeDetails')"></v-btn>
           </v-toolbar>
 
           <!-- Contextual Quick-Links Strip -->
@@ -691,7 +717,7 @@
             </v-btn>
           </div>
           <!-- Drawer Content Tabs -->
-          <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="border-b px-2 bg-surface flex-shrink-0">
+          <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="detail-tabs border-b px-2 bg-surface flex-shrink-0">
             <v-tab value="update" v-if="selectedContainer.result">
               <v-icon start size="small">mdi-package-down</v-icon> {{ $t('containers.tabUpdate') }}
             </v-tab>
@@ -710,7 +736,7 @@
           </v-tabs>
 
           <!-- Drawer Tab Windows -->
-          <div class="pa-4 flex-grow-1 overflow-y-auto">
+          <div class="detail-body pa-4 flex-grow-1 overflow-y-auto">
             <v-window v-model="drawerTab">
               <v-window-item value="update" v-if="selectedContainer.result">
                 <container-update
@@ -816,6 +842,7 @@
 </template>
 
 <script lang="ts">
+import ContainerCompactSummary from "@/components/ContainerCompactSummary.vue";
 import ContainerFilter from "@/components/ContainerFilter.vue";
 import ContainerDetail from "@/components/ContainerDetail.vue";
 import ContainerError from "@/components/ContainerError.vue";
@@ -848,9 +875,11 @@ import {
   VersionFilters,
 } from "@/services/version";
 import { defineComponent } from "vue";
+import { useLayout } from "vuetify";
 
 export default defineComponent({
   components: {
+    ContainerCompactSummary,
     ContainerFilter,
     ContainerDetail,
     ContainerError,
@@ -860,6 +889,11 @@ export default defineComponent({
     ContainerUpdateDialog,
     ContainerBatchUpdateDialog,
     IconRenderer,
+  },
+
+  setup() {
+    const { mainRect } = useLayout();
+    return { mainRect };
   },
 
   data() {
@@ -967,9 +1001,17 @@ export default defineComponent({
       if (!this.currentUser) return true;
       return this.currentUser.role === "admin" || this.currentUser.role === "rw";
     },
+    compact(): boolean {
+      return this.$vuetify.display.xs;
+    },
+    detailDrawerWidth(): number {
+      const width = this.$vuetify.display.width;
+      const railWidth = this.compact ? this.mainRect.left : 0;
+      return Math.min(width - railWidth, 640);
+    },
     headers() {
       const t = (this as any).$t;
-      return [
+      const columns = [
         {
           title: t("containers.watcher"),
           key: "watcher",
@@ -1030,6 +1072,21 @@ export default defineComponent({
           align: "end",
         },
       ];
+      if (!this.compact) return columns;
+      return [
+        ...(this.canWrite ? [{ key: "data-table-select", width: 40, headerProps: { class: "compact-select-header" }, cellProps: { role: "cell" } }] : []),
+        ...(this.groupByLabel ? [{
+          key: "data-table-group",
+          width: 0,
+          headerProps: { class: "d-none" },
+          cellProps: { class: "d-none" },
+        }] : []),
+        ...columns
+          .filter(({ key }) => key === "displayName" || key === "actions")
+          .map((column) => column.key === "actions"
+            ? { ...column, title: "", width: 40, cellProps: { class: "compact-actions-cell", role: "cell" } }
+            : { ...column, cellProps: { class: "compact-summary-cell", role: "cell" } }),
+      ];
     },
     groupBy() {
       if (this.groupByLabel) {
@@ -1054,6 +1111,9 @@ export default defineComponent({
         .map((c) => c.stack)
         .filter((s) => Boolean(s));
       return [...new Set(allStacks)].sort();
+    },
+    updateCount() {
+      return this.containers.filter((c) => c.updateAvailable).length;
     },
     updateKinds() {
       const kinds: string[] = [];
@@ -1359,6 +1419,23 @@ export default defineComponent({
         default:
           return "info";
       }
+    },
+
+    getCompactStatus(container: VersionContainerLike & { updateAvailable?: boolean; isSnoozed?: boolean; isCoolingDown?: boolean }) {
+      if (container.updateAvailable) return undefined;
+      const t = (this as any).$t;
+      const { label } = this.getSnoozedVersion(container);
+      if (container.isSnoozed || label) {
+        return {
+          label: label
+            ? `${t('containers.snoozed')} (${label})`
+            : t('containers.snoozed'),
+          color: "warning" as const,
+        };
+      }
+      return container.isCoolingDown
+        ? { label: t('containers.coolingDown'), color: "info" as const }
+        : { label: t('containers.upToDate') };
     },
 
     getNewVersionClass(container: any) {
@@ -1698,6 +1775,190 @@ export default defineComponent({
 </script>
 
 <style scoped>
+.compact-detail-drawer :deep(.v-navigation-drawer__content) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-heading {
+  display: flex;
+  order: -1;
+  align-items: center;
+  flex: 1;
+  overflow: hidden;
+  margin-inline-end: 8px;
+}
+
+.detail-actions {
+  display: contents;
+}
+
+.detail-actions > .v-btn {
+  margin-inline-end: 4px;
+}
+
+.compact-detail-drawer .detail-toolbar :deep(.v-toolbar__content) {
+  display: flow-root;
+  height: auto !important;
+  min-height: 64px;
+  padding-block: 8px;
+}
+
+.compact-detail-drawer .detail-actions {
+  display: flex;
+  float: inline-end;
+  margin-inline-start: 6px;
+}
+
+.compact-detail-drawer .detail-actions > .v-btn {
+  width: 32px;
+  height: 32px;
+  margin-inline-end: 0;
+}
+
+.compact-detail-drawer .detail-heading {
+  display: block;
+  overflow: visible;
+  margin-inline-end: 0;
+}
+
+.compact-detail-drawer .detail-icon {
+  float: inline-end;
+  margin-block: 3px;
+  margin-inline-start: 6px;
+}
+
+/* Keep the line boxes in the same flow as the floated actions so they can
+   use the full width once they clear the buttons. */
+.compact-detail-drawer .detail-wording .text-subtitle-1 {
+  line-height: 32px;
+}
+
+.compact-detail-drawer .detail-wording {
+  overflow-wrap: anywhere;
+}
+
+/* The slide group's tab buttons stay 36px tall even when its root shrinks. */
+.compact-detail-drawer .detail-tabs {
+  flex: none;
+}
+
+.compact-detail-drawer .detail-shell {
+  min-height: 0;
+}
+
+.compact-detail-drawer .detail-body {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow-wrap: anywhere;
+}
+
+.compact-detail-drawer :deep(.detail-body .v-list-item-subtitle),
+.compact-detail-drawer :deep(.detail-body .v-list-item-title) {
+  display: block;
+  white-space: normal;
+}
+
+.compact-containers :deep(table) {
+  border-collapse: separate;
+  border-spacing: 0 6px;
+  table-layout: fixed;
+}
+
+.compact-containers :deep(table),
+.compact-containers :deep(tbody) {
+  display: block;
+}
+
+.compact-containers :deep(thead),
+.compact-containers :deep(.v-data-table-group-header-row) {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+/* The compact table no longer stretches its empty row and cell. */
+.compact-containers :deep(.v-data-table-rows-no-data),
+.compact-containers :deep(.v-data-table-rows-no-data > td) {
+  display: block;
+  height: auto !important;
+}
+
+.compact-containers :deep(th.compact-select-header) {
+  padding-inline: 0 !important;
+}
+
+.compact-containers :deep(th.compact-select-header .v-selection-control) {
+  justify-content: center;
+}
+
+.compact-selectable :deep(th.compact-select-header + th:not(.d-none)),
+.compact-selectable :deep(th.compact-select-header + th.d-none + th) {
+  padding-inline-start: 0;
+}
+
+.compact-containers :deep(.v-data-table__tr) {
+  border-radius: 8px;
+  margin-block: 6px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.compact-containers :deep(.compact-summary-cell) {
+  display: block;
+  height: auto !important;
+  padding-inline: 12px;
+  border: thin solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 8px;
+}
+
+.compact-containers :deep(.v-data-table__tr > :is(.v-data-table__td--select-row, .compact-actions-cell)) {
+  position: absolute;
+  inset-block-start: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 40px !important;
+  border-bottom: 0 !important;
+  height: 40px;
+  padding: 0;
+}
+
+.compact-containers :deep(.v-data-table__tr > .v-data-table__td--select-row) {
+  inset-inline-start: 0;
+}
+
+.compact-containers :deep(.compact-actions-cell) {
+  inset-inline-end: 0;
+}
+
+.compact-containers :deep(.summary-name) {
+  padding-inline-end: 28px;
+}
+
+.compact-selectable :deep(.summary-name) {
+  padding-inline-start: 28px;
+}
+
+.compact-containers :deep(.v-data-table__wrapper),
+.compact-containers :deep(.v-table__wrapper) {
+  padding-inline: 8px;
+}
+
+.compact-containers :deep(.v-data-table-footer) {
+  flex-wrap: wrap;
+  padding-inline: 4px;
+}
+
+.compact-containers .group-header-cell > div {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
 .cursor-pointer {
   cursor: pointer;
 }
@@ -1737,6 +1998,10 @@ export default defineComponent({
 .known-unwatched-row:hover {
   opacity: 1;
   background-color: rgba(var(--v-theme-primary), 0.04);
+}
+
+.compact-action-group {
+  display: contents;
 }
 
 .source-link-btn {

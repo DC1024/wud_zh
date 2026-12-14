@@ -68,14 +68,20 @@
               hide-details
             >
               <v-radio
+                :label="$t('profile.lightTheme')"
+                value="light"
+                color="primary"
+                class="mb-2"
+              ></v-radio>
+              <v-radio
                 :label="$t('profile.darkTheme')"
                 value="dark"
                 color="primary"
                 class="mb-2"
               ></v-radio>
               <v-radio
-                :label="$t('profile.lightTheme')"
-                value="light"
+                :label="$t('profile.systemThemeFollowDevice')"
+                value="system"
                 color="primary"
               ></v-radio>
             </v-radio-group>
@@ -440,6 +446,14 @@ import {
 } from '@/services/profile';
 import { UserItem } from '@/services/user';
 import { copyToClipboard } from '@/services/clipboard';
+import {
+  applyThemePreference,
+  getStoredThemePreference,
+  isThemePreference,
+  storeThemePreference,
+  themePreference,
+  ThemePreference,
+} from '@/services/theme';
 
 export default defineComponent({
   name: 'ProfileView',
@@ -453,7 +467,7 @@ export default defineComponent({
     const isLoading = ref(false);
 
     // Preferences
-    const selectedTheme = ref<'light' | 'dark'>('dark');
+    const selectedTheme = themePreference;
 
     // Password change
     const passwordValid = ref(false);
@@ -543,10 +557,14 @@ export default defineComponent({
       isLoading.value = true;
       try {
         profile.value = await getProfile();
-        if (profile.value?.preferences?.theme) {
-          selectedTheme.value = profile.value.preferences.theme;
+        const preference = profile.value?.preferences?.theme;
+        if (isThemePreference(preference)) {
+          // The saved preference may have been changed in another tab or device:
+          // apply it, so the active theme, radio and drawer stay in sync.
+          applyThemePreference(theme, preference);
+          storeThemePreference(preference);
         } else {
-          selectedTheme.value = localStorage.darkMode === 'true' ? 'dark' : 'light';
+          selectedTheme.value = getStoredThemePreference();
         }
         tokens.value = await listTokens();
       } catch (e: any) {
@@ -556,9 +574,9 @@ export default defineComponent({
       }
     };
 
-    const onThemeChange = async (val: 'light' | 'dark') => {
-      theme.global.name.value = val;
-      localStorage.darkMode = String(val === 'dark');
+    const onThemeChange = async (val: ThemePreference) => {
+      applyThemePreference(theme, val);
+      storeThemePreference(val);
       try {
         await updatePreferences({ theme: val });
         notify(t('profile.themeSaved'), 'success');

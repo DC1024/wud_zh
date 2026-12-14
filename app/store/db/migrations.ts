@@ -219,6 +219,15 @@ export const migrations: Migration[] = [
         ],
     },
     {
+        id: 10,
+        name: '0010_cooldown_from_detection',
+        sql: [
+            `ALTER TABLE containers ADD COLUMN delay_from TEXT;`,
+            `ALTER TABLE container_results_history ADD COLUMN detected_at TEXT;`,
+            `UPDATE container_results_history SET detected_at = strftime('%Y-%m-%dT%H:%M:%fZ', checked_at) WHERE detected_at IS NULL AND checked_at IS NOT NULL;`,
+        ],
+    },
+    {
         // Fork-owned migration. Parked at 9005 (not 5..8) so it can never
         // occupy an id upstream is about to use; see FORK_MIGRATION_ID_BASE.
         id: 9005,

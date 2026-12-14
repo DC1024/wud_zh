@@ -59,6 +59,7 @@ function buildContainerFromRows(
         snoozedVersion: containerRow.snoozedVersion ?? undefined,
         snoozedUntil: containerRow.snoozedUntil ?? undefined,
         delay: containerRow.delay ?? undefined,
+        delayFrom: containerRow.delayFrom ?? undefined,
         updatedAt: normalizeSqliteTimestamp(containerRow.updatedAt),
     };
 
@@ -94,6 +95,7 @@ function buildContainerFromRows(
                 tag: historyRow.tag ?? undefined,
                 digest: historyRow.digest ?? undefined,
                 created: historyRow.created ?? undefined,
+                detectedAt: historyRow.detectedAt ?? undefined,
                 version: historyRow.version ?? undefined,
                 link: historyRow.link ?? undefined,
                 candidates: historyRow.candidates ?? undefined,
@@ -175,6 +177,7 @@ export function completeContainerShapeForApi(container: Container): Container {
         snoozedVersion: container.snoozedVersion ?? undefined,
         snoozedUntil: container.snoozedUntil ?? undefined,
         delay: container.delay ?? undefined,
+        delayFrom: container.delayFrom ?? undefined,
     };
 
     if (container.image) {
@@ -208,6 +211,7 @@ export function completeContainerShapeForApi(container: Container): Container {
             tag: container.result.tag ?? undefined,
             digest: container.result.digest ?? undefined,
             created: container.result.created ?? undefined,
+            detectedAt: container.result.detectedAt ?? undefined,
             version: container.result.version ?? undefined,
             link: container.result.link ?? undefined,
             candidates: container.result.candidates ?? undefined,
@@ -244,6 +248,22 @@ export function completeContainerShapeForApi(container: Container): Container {
 }
 
 /**
+ * Set result.detectedAt to the stored first detection time, or to now for a new result.
+ * Mutates the container so the caller (and the triggers it reports to) see the same value.
+ */
+function stampDetection(
+    container: Container,
+    storedDetectedAt?: string | null,
+) {
+    if (!container.result) {
+        return;
+    }
+    container.result.detectedAt = storedDetectedAt
+        ? normalizeSqliteTimestamp(storedDetectedAt)
+        : new Date().toISOString();
+}
+
+/**
  * Insert new Container.
  */
 export function insertContainer(container: any): Container {
@@ -271,6 +291,7 @@ export function insertContainer(container: any): Container {
             snoozedVersion: containerToSave.snoozedVersion,
             snoozedUntil: containerToSave.snoozedUntil,
             delay: containerToSave.delay,
+            delayFrom: containerToSave.delayFrom,
         })
         .run();
 
@@ -300,12 +321,14 @@ export function insertContainer(container: any): Container {
 
     // 3. Insert initial history
     if (containerToSave.result || containerToSave.error) {
+        stampDetection(containerToSave);
         db.insert(schema.containerResultsHistory)
             .values({
                 containerId: containerToSave.id,
                 tag: containerToSave.result?.tag,
                 digest: containerToSave.result?.digest,
                 created: containerToSave.result?.created,
+                detectedAt: containerToSave.result?.detectedAt,
                 version: containerToSave.result?.version,
                 link: containerToSave.result?.link,
                 candidates: containerToSave.result?.candidates,
@@ -327,11 +350,15 @@ export function insertContainer(container: any): Container {
 /**
  * Update existing container.
  */
-export function updateContainer(container: any): Container {
+export function updateContainer(
+    container: any,
+    options?: { refreshLabels: boolean },
+): Container {
     const containerToReturn = validateContainer(container);
     const db = getDb();
     // Listeners keyed by name (MQTT topics) need the old one to clean up after a rename.
     const previousContainer = getContainer(containerToReturn.id);
+    const clearedLabelValue = options?.refreshLabels ? null : undefined;
 
     // 1. Update or upsert container record
     db.insert(schema.containers)
@@ -354,6 +381,7 @@ export function updateContainer(container: any): Container {
             snoozedVersion: containerToReturn.snoozedVersion,
             snoozedUntil: containerToReturn.snoozedUntil,
             delay: containerToReturn.delay,
+            delayFrom: containerToReturn.delayFrom,
             updatedAt: sql`CURRENT_TIMESTAMP`,
         })
         .onConflictDoUpdate({
@@ -364,14 +392,18 @@ export function updateContainer(container: any): Container {
                 displayIcon: containerToReturn.displayIcon,
                 status: containerToReturn.status,
                 watcher: containerToReturn.watcher,
-                stack: containerToReturn.stack,
-                includeTags: containerToReturn.includeTags,
-                excludeTags: containerToReturn.excludeTags,
-                transformTags: containerToReturn.transformTags,
-                linkTemplate: containerToReturn.linkTemplate,
-                link: containerToReturn.link,
-                triggerInclude: containerToReturn.triggerInclude,
-                triggerExclude: containerToReturn.triggerExclude,
+                stack: containerToReturn.stack ?? clearedLabelValue,
+                includeTags: containerToReturn.includeTags ?? null,
+                excludeTags: containerToReturn.excludeTags ?? null,
+                transformTags:
+                    containerToReturn.transformTags ?? clearedLabelValue,
+                linkTemplate:
+                    containerToReturn.linkTemplate ?? clearedLabelValue,
+                link: containerToReturn.link ?? clearedLabelValue,
+                triggerInclude:
+                    containerToReturn.triggerInclude ?? clearedLabelValue,
+                triggerExclude:
+                    containerToReturn.triggerExclude ?? clearedLabelValue,
                 labels: containerToReturn.labels,
                 snoozedVersion:
                     containerToReturn.snoozedVersion !== undefined
@@ -381,7 +413,8 @@ export function updateContainer(container: any): Container {
                     containerToReturn.snoozedUntil !== undefined
                         ? containerToReturn.snoozedUntil
                         : sql`snoozed_until`,
-                delay: containerToReturn.delay,
+                delay: containerToReturn.delay ?? clearedLabelValue,
+                delayFrom: containerToReturn.delayFrom ?? clearedLabelValue,
                 updatedAt: sql`CURRENT_TIMESTAMP`,
             },
         })
@@ -494,10 +527,13 @@ export function updateContainer(container: any): Container {
                 }
             }
 
+            // Same result: keep the first detection time (stamp it now if the row has none)
+            stampDetection(containerToReturn, latestHistory.detectedAt);
             // Simply update checked_at on the existing record, and keep result metadata and updateAvailable in sync
             db.update(schema.containerResultsHistory)
                 .set({
                     checkedAt: sql`CURRENT_TIMESTAMP`,
+                    detectedAt: containerToReturn.result?.detectedAt,
                     created: containerToReturn.result?.created,
                     version: containerToReturn.result?.version,
                     candidates: containerToReturn.result?.candidates ?? null,
@@ -511,6 +547,18 @@ export function updateContainer(container: any): Container {
                 .where(eq(schema.containerResultsHistory.id, latestHistory.id))
                 .run();
         } else {
+            // When only the error changed (same tag and digest), the result was already
+            // detected: carry its detection time so a failed check does not restart the cool-down.
+            const sameResultAsLatest =
+                latestHistory &&
+                containerToReturn.result &&
+                latestHistory.tag === (containerToReturn.result.tag ?? null) &&
+                latestHistory.digest ===
+                    (containerToReturn.result.digest ?? null);
+            stampDetection(
+                containerToReturn,
+                sameResultAsLatest ? latestHistory.detectedAt : undefined,
+            );
             if (
                 containerToReturn.result &&
                 containerToReturn.updateAvailable !== true
@@ -522,13 +570,13 @@ export function updateContainer(container: any): Container {
                     ? (containerToReturn.result?.preloaded ?? null)
                     : null;
 
-            // Result or error changed: append new history entry
             db.insert(schema.containerResultsHistory)
                 .values({
                     containerId: containerToReturn.id,
                     tag: containerToReturn.result?.tag,
                     digest: containerToReturn.result?.digest,
                     created: containerToReturn.result?.created,
+                    detectedAt: containerToReturn.result?.detectedAt,
                     version: containerToReturn.result?.version,
                     link: containerToReturn.result?.link,
                     candidates: containerToReturn.result?.candidates,
