@@ -192,7 +192,7 @@
                 :registry="(item.raw || item).image?.registry?.name"
                 :stack="(item.raw || item).stack"
                 :upstream="(item.raw || item).image?.upstream"
-                :release-notes="((item.raw || item).updateAvailable && (item.raw || item).result?.changelogUrl) || (item.raw || item).changelogUrl"
+                :release-notes="getSafeExternalUrl(((item.raw || item).updateAvailable && (item.raw || item).result?.changelogUrl) || (item.raw || item).changelogUrl)"
                 @open="openContainerDrawer(item.raw || item)"
               />
               <div v-else class="d-flex align-center font-weight-medium">
@@ -296,7 +296,7 @@
                       </template>
                       <span class="text-caption">{{ $t('containers.candidateUpdateHint', { kind: candidate.kind }) }}</span>
                     </v-tooltip>
-                    <v-tooltip bottom v-if="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)">
+                    <v-tooltip bottom v-if="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))">
                       <template v-slot:activator="{ props }">
                         <v-btn
                           icon="mdi-history"
@@ -304,7 +304,7 @@
                           color="secondary"
                           size="small"
                           class="ml-1"
-                          :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                          :href="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
                           target="_blank"
                           rel="noopener noreferrer"
                           v-bind="props"
@@ -436,28 +436,28 @@
                       @click.stop="executeUnsnooze(item.raw || item)"
                     />
                     <v-list-item
-                      v-if="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
+                      v-if="getSafeExternalUrl((item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link))"
                       prepend-icon="mdi-book-open-page-variant"
                       :title="$t('containers.documentation')"
-                      :href="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
+                      :href="getSafeExternalUrl((item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link))"
                       target="_blank"
                       rel="noopener noreferrer"
                       @click.stop
                     />
                     <v-list-item
-                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && ((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
+                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
                       prepend-icon="mdi-history"
                       :title="$t('containers.releaseNotesTag', { tag: getNewVersion(item.raw || item) })"
-                      :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                      :href="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
                       target="_blank"
                       rel="noopener noreferrer"
                       @click.stop
                     />
                     <v-list-item
-                      v-else-if="item.raw ? item.raw.changelogUrl : item.changelogUrl"
+                      v-else-if="getSafeExternalUrl(item.raw ? item.raw.changelogUrl : item.changelogUrl)"
                       prepend-icon="mdi-history"
                       :title="$t('containers.changelog')"
-                      :href="item.raw ? item.raw.changelogUrl : item.changelogUrl"
+                      :href="getSafeExternalUrl(item.raw ? item.raw.changelogUrl : item.changelogUrl)"
                       target="_blank"
                       rel="noopener noreferrer"
                       @click.stop
@@ -864,6 +864,7 @@ import { getRegistryProviderIcon } from "@/services/registry";
 import { getUser } from "@/services/auth";
 import { eventService } from "@/services/event";
 import { copyToClipboard } from "@/services/clipboard";
+import { getSafeExternalUrl } from "@/services/url";
 import {
   formatCurrentVersion,
   formatNewVersion,
@@ -876,6 +877,7 @@ import {
 } from "@/services/version";
 import { defineComponent } from "vue";
 import { useLayout } from "vuetify";
+import { useItemsPerPage } from "@/composables/useItemsPerPage";
 
 export default defineComponent({
   components: {
@@ -893,23 +895,11 @@ export default defineComponent({
 
   setup() {
     const { mainRect } = useLayout();
-    return { mainRect };
+    const { itemsPerPage } = useItemsPerPage();
+    return { mainRect, itemsPerPage };
   },
 
   data() {
-    let itemsPerPage = 10;
-    try {
-      const saved = localStorage.getItem("itemsPerPage") || localStorage.itemsPerPage;
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!isNaN(parsed)) {
-          itemsPerPage = parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
-
     return {
       containers: [] as any[],
       registrySelected: "",
@@ -921,8 +911,6 @@ export default defineComponent({
       groupByLabel: "",
       oldestFirst: false,
       currentUser: null as any,
-      itemsPerPage,
-
       drawerOpen: false,
       selectedContainer: null as any,
       drawerTab: "triggers",
@@ -957,13 +945,6 @@ export default defineComponent({
       // containers that disappeared or no longer have an update. In-place SSE
       // updates do not reach this shallow watcher and prune explicitly.
       this.pruneSelection();
-    },
-    itemsPerPage(val: number) {
-      try {
-        localStorage.setItem("itemsPerPage", String(val));
-      } catch {
-        // ignore
-      }
     },
   },
 
@@ -1268,21 +1249,7 @@ export default defineComponent({
 
   methods: {
     getRegistryProviderIcon,
-
-    getSafeExternalUrl(raw?: string): string | undefined {
-      if (!raw || typeof raw !== "string") return undefined;
-      const trimmed = raw.trim();
-      if (!trimmed) return undefined;
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-          return undefined;
-        }
-        return parsed.href;
-      } catch {
-        return undefined;
-      }
-    },
+    getSafeExternalUrl,
 
     getUpstreamTooltip(url?: string): string {
       const fallback = this.$t("containers.sourceCodeLower") as string;

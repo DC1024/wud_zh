@@ -380,6 +380,7 @@ import { getWatcherIcon } from "@/services/watcher";
 import { getAuthenticationIcon } from "@/services/authentication";
 import { getUserIcon } from "@/services/user";
 import { updatePreferences } from "@/services/profile";
+import { setCurrentUser } from "@/composables/useItemsPerPage";
 import {
   applyThemePreference,
   getStoredThemePreference,
@@ -473,7 +474,13 @@ export default defineComponent({
       storeThemePreference(value);
       applyThemePreference(theme, value);
       if (props.user) {
-        updatePreferences({ theme: value }).catch(() => {});
+        updatePreferences({ theme: value })
+          .then((updatedUser) => {
+            if (updatedUser) {
+              setCurrentUser(updatedUser);
+            }
+          })
+          .catch(() => {});
       }
     };
 

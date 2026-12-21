@@ -30,3 +30,7 @@ description: Unreleased changes and upcoming features in WUD (What's Up Docker?)
 - 🐛 [TRIGGER] Preserve file ownership and permissions when updating Docker Compose files (fixes #1577)
 - 🐛 [WATCHER] Honour the stored watch preference during targeted reconciliation so a restarted container is not pruned from the store
 - 🐛 [WATCHER] Reconcile store containers when the Docker event stream reconnects (fixes #1575)
+- 🚀 [WATCHER] Add configurable per-SemVer-kind cool-down delays (`patch`, `minor`, `major`) across Docker, Swarm, Kubernetes, and Nomad watchers (#1667)
+- 🚀 [WATCHER] Add `wud.version.source` to read the version from a chosen label or environment variable built into the image
+- 🐛 [TRIGGER] Automatically remove the `wud-self-update` helper container after a successful self-update and prune the superseded WUD image when `prune` is enabled (fixes #1671)
+- 🐛 [WATCHER] Prevent false digest updates after a temporary failure to resolve the local manifest in Docker, Swarm, Kubernetes, and Nomad.

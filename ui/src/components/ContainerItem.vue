@@ -250,34 +250,37 @@
                   :title="$t('containers.documentation')"
                   :href="docUrl"
                   target="_blank"
+                  rel="noopener noreferrer"
                 >
                   {{ $t('containers.docs') }}
                   <v-icon right>mdi-book-open-page-variant</v-icon>
                 </v-btn>
 
                 <v-btn
-                  v-if="container.updateAvailable ? (container.result?.changelogUrl || container.changelogUrl) : container.changelogUrl"
+                  v-if="safeChangelogUrl"
                   small
                   color="secondary"
                   variant="outlined"
                   class="mr-2"
                   :title="container.updateAvailable ? (container.result?.tag ? $t('containers.releaseNotesTag', { tag: container.result.tag }) : $t('containers.releaseNotes')) : $t('containers.changelog')"
-                  :href="container.updateAvailable ? (container.result?.changelogUrl || container.changelogUrl) : container.changelogUrl"
+                  :href="safeChangelogUrl"
                   target="_blank"
+                  rel="noopener noreferrer"
                 >
                   {{ container.updateAvailable ? $t('containers.releaseNotes') : $t('containers.changelog') }}
                   <v-icon right>mdi-history</v-icon>
                 </v-btn>
 
                 <v-btn
-                  v-if="container.upstreamUrl"
+                  v-if="safeUpstreamUrl"
                   small
                   color="secondary"
                   variant="outlined"
                   class="mr-2"
                   :title="$t('containers.sourceCode')"
-                  :href="container.upstreamUrl"
+                  :href="safeUpstreamUrl"
                   target="_blank"
+                  rel="noopener noreferrer"
                 >
                   {{ $t('containers.source') }}
                   <v-icon right>mdi-code-tags</v-icon>
@@ -362,6 +365,7 @@ import { useDisplay } from "vuetify";
 import { getRegistryProviderIcon } from "@/services/registry";
 import { getUser } from "@/services/auth";
 import { copyToClipboard } from "@/services/clipboard";
+import { getSafeExternalUrl } from "@/services/url";
 import {
   formatCurrentVersion,
   formatNewVersion,
@@ -510,9 +514,20 @@ export default defineComponent({
     },
 
     docUrl(): string | undefined {
-      return (
-        this.container.documentationUrl || this.container.link || undefined
+      return getSafeExternalUrl(
+        this.container.documentationUrl || this.container.link
       );
+    },
+
+    safeChangelogUrl(): string | undefined {
+      const raw = this.container.updateAvailable
+        ? this.container.result?.changelogUrl || this.container.changelogUrl
+        : this.container.changelogUrl;
+      return getSafeExternalUrl(raw);
+    },
+
+    safeUpstreamUrl(): string | undefined {
+      return getSafeExternalUrl(this.container.upstreamUrl);
     },
   },
 

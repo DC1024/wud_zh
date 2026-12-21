@@ -26,6 +26,9 @@ import {
     wudStack,
     wudWatchDelay,
     wudTagDelay,
+    wudWatchDelayPatch,
+    wudWatchDelayMinor,
+    wudWatchDelayMajor,
     wudWatchDelayFrom,
 } from './label';
 import {
@@ -45,6 +48,7 @@ import {
 import {
     ImageLabelCache,
     getImmutableImageRef,
+    isImmutableSha256Ref,
     hasSensitiveLabels,
     resolveSanitizedLabels,
 } from './labelSanitizer';
@@ -52,6 +56,10 @@ export { getTagCandidates } from './tagFilters';
 export { getLookupContainer } from './upstream';
 import * as storeContainer from '../../../store/container';
 import * as storeWatchPreference from '../../../store/watchPreference';
+import {
+    getImageVersion,
+    wudVersionSource,
+} from '../../../model/versionSource';
 import { isOneshot } from '../../../runtime/mode';
 import {
     validate as validateContainer,
@@ -72,8 +80,13 @@ import Registry, {
     isNonContainerArtifactError,
 } from '../../../registries/Registry';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
-import Watcher, { ReconcileOptions, ContainerReport } from '../../Watcher';
+import Watcher, {
+    ReconcileOptions,
+    ContainerReport,
+    createDelayConfigurationSchema,
+} from '../../Watcher';
 import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveLocalManifestDigest } from '../../localManifestDigest';
 import { ComponentConfiguration } from '../../../registry/Component';
 import { Logger } from 'pino';
 
@@ -94,6 +107,22 @@ export const DESTROYED_CONTAINERS_TTL_MS = 10 * 60 * 1000;
 export const DESTROYED_CONTAINERS_MAX_SIZE = 1000;
 export const MAX_DOCKER_EVENT_BYTES = 1024 * 1024;
 
+function imageVersion(
+    image: Dockerode.ImageInspectInfo,
+    ref: string,
+    source?: string,
+): string | undefined {
+    if (source !== undefined) {
+        return isImmutableSha256Ref(ref) && ref === image.Id
+            ? getImageVersion(source, image.Config)
+            : undefined;
+    }
+    const raw =
+        image.Config?.Labels?.['org.opencontainers.image.version'] ||
+        image.ContainerConfig?.Labels?.['org.opencontainers.image.version'];
+    return typeof raw === 'string' ? raw.trim() || undefined : undefined;
+}
+
 export interface DockerWatcherConfiguration extends ComponentConfiguration {
     socket: string;
     host?: string;
@@ -112,6 +141,9 @@ export interface DockerWatcherConfiguration extends ComponentConfiguration {
     watchevents: boolean;
     watchatstart: boolean;
     delay?: string;
+    delaypatch?: string;
+    delayminor?: string;
+    delaymajor?: string;
     delayfrom?: string;
     exclude?: string;
     include?: string;
@@ -522,7 +554,39 @@ export class Docker extends Watcher {
         Container,
         symbol | undefined
     >();
+    private readonly abortedContainerReports = new WeakSet<ContainerReport>();
     private readonly imageLabelCache = new ImageLabelCache();
+
+    /**
+     * Return true when a reconciled report is still valid to emit as a batch report.
+     */
+    private isReconciledReportCurrent(report: ContainerReport): boolean {
+        const { container } = report;
+        return (
+            !this.abortedContainerReports.has(report) &&
+            !this.isContainerDestroyed(container.id) &&
+            !this.pendingTagRenames.has(container.id) &&
+            !this.hasDifferentTagPolicy(
+                container,
+                this.getLatestTagPolicyContainer(container),
+            )
+        );
+    }
+
+    /**
+     * Emit container reports for batch-mode triggers when the watcher is active and reports remain current.
+     */
+    private emitReconciledContainerReports(reports: ContainerReport[]): void {
+        if (this.isDeregistered || reports.length === 0) {
+            return;
+        }
+        const currentReports = reports.filter((report) =>
+            this.isReconciledReportCurrent(report),
+        );
+        if (currentReports.length > 0) {
+            event.emitContainerReports(currentReports);
+        }
+    }
 
     private async observeTagPolicyList<T>(
         read: (versions: ReadonlyMap<string, symbol>) => Promise<T>,
@@ -626,10 +690,16 @@ export class Docker extends Watcher {
         return filtersChanged || resultChanged;
     }
 
-    private applyContainerLabels(
+    private async applyContainerLabels(
         container: Container,
         labels: Record<string, string>,
-    ): void {
+    ): Promise<void> {
+        if (container.labels?.[wudVersionSource] !== labels[wudVersionSource]) {
+            await this.refreshStoredVersion(
+                container,
+                labels[wudVersionSource],
+            );
+        }
         const oldLinks = [
             container.documentationUrl,
             container.upstreamUrl,
@@ -661,13 +731,21 @@ export class Docker extends Watcher {
             labels[dockerComposeProject] ||
             labels['com.docker.compose.project'] ||
             undefined;
-        container.delay =
-            labels[wudWatchDelay] ||
-            labels[wudTagDelay] ||
-            this.configuration.delay;
-        container.delayFrom = this.resolveDelayFrom(
-            labels[wudWatchDelayFrom] || this.configuration.delayfrom,
+        const delays = this.resolveContainerDelays(
+            {
+                delay: labels[wudWatchDelay] || labels[wudTagDelay],
+                delayPatch: labels[wudWatchDelayPatch],
+                delayMinor: labels[wudWatchDelayMinor],
+                delayMajor: labels[wudWatchDelayMajor],
+                delayFrom: labels[wudWatchDelayFrom],
+            },
+            this.configuration,
         );
+        container.delay = delays.delay;
+        container.delayPatch = delays.delayPatch;
+        container.delayMinor = delays.delayMinor;
+        container.delayMajor = delays.delayMajor;
+        container.delayFrom = delays.delayFrom;
         if (container.result) {
             delete container.result.changelogUrl;
         }
@@ -745,7 +823,7 @@ export class Docker extends Watcher {
                     ));
             const renamed = name !== latestContainer.name;
             if (labelsChanged) {
-                this.applyContainerLabels(
+                await this.applyContainerLabels(
                     latestContainer,
                     sanitizedActiveLabels,
                 );
@@ -858,12 +936,7 @@ export class Docker extends Watcher {
             }),
             watchevents: this.joi.boolean().default(true),
             watchatstart: this.joi.boolean().default(true),
-            delay: this.joi.string().optional(),
-            delayfrom: this.joi
-                .string()
-                .lowercase()
-                .valid('created', 'detected')
-                .optional(),
+            ...createDelayConfigurationSchema(this.joi),
             exclude: this.joi.string().optional(),
             include: this.joi.string().optional(),
         });
@@ -1434,6 +1507,7 @@ export class Docker extends Watcher {
                         id.length > 0 &&
                         !storeIds.has(id),
                 );
+            const reconciledReports: ContainerReport[] = [];
             for (const containerId of toAddIds) {
                 if (this.isDeregistered) {
                     return;
@@ -1441,8 +1515,12 @@ export class Docker extends Watcher {
                 this.log.info(
                     `Reconciling active container ${containerId} missing from store during ${reason} reconciliation`,
                 );
-                await this.reconcileContainer(containerId);
+                const report = await this.reconcileContainer(containerId);
+                if (report) {
+                    reconciledReports.push(report);
+                }
             }
+            this.emitReconciledContainerReports(reconciledReports);
         } catch (e: unknown) {
             this.log.warn(
                 `Failed ${reason} reconciliation of store containers: ${formatErrorMessage(e)}`,
@@ -1533,13 +1611,41 @@ export class Docker extends Watcher {
                 continue;
             }
 
-            if (!areLabelsEqual(stored.labels, sanitized.labels)) {
+            const labelsChanged = !areLabelsEqual(
+                stored.labels,
+                sanitized.labels,
+            );
+            const source = sanitized.labels[wudVersionSource];
+            const recheck =
+                source !== undefined ||
+                stored.labels?.[wudVersionSource] !== undefined;
+            if (recheck) {
+                // Older stores may have kept an unrecognized selector alongside default OCI values.
+                await this.refreshStoredVersion(stored, source);
+            }
+            if (labelsChanged) {
                 this.applySanitizedLabelsToStoredContainer(
                     stored,
                     sanitized.labels,
                 );
+            }
+            if (labelsChanged || recheck) {
                 storeContainer.updateContainer(stored);
             }
+        }
+    }
+
+    private async refreshStoredVersion(container: Container, source?: string) {
+        if (container.result) delete container.result.version;
+        const id = container.image.id;
+        delete container.image.version;
+        if (!isImmutableSha256Ref(id)) return;
+        try {
+            const image = await this.dockerApi.getImage(id).inspect();
+            if (image.Id === id)
+                container.image.version = imageVersion(image, id, source);
+        } catch {
+            this.log.debug('Cannot verify stored image version');
         }
     }
 
@@ -1573,10 +1679,23 @@ export class Docker extends Watcher {
             sanitizedLabels[dockerComposeProject] ||
             sanitizedLabels['com.docker.compose.project'] ||
             undefined;
-        containerFound.delay =
-            sanitizedLabels[wudWatchDelay] ||
-            sanitizedLabels[wudTagDelay] ||
-            this.configuration.delay;
+        const delays = this.resolveContainerDelays(
+            {
+                delay:
+                    sanitizedLabels[wudWatchDelay] ||
+                    sanitizedLabels[wudTagDelay],
+                delayPatch: sanitizedLabels[wudWatchDelayPatch],
+                delayMinor: sanitizedLabels[wudWatchDelayMinor],
+                delayMajor: sanitizedLabels[wudWatchDelayMajor],
+                delayFrom: sanitizedLabels[wudWatchDelayFrom],
+            },
+            this.configuration,
+        );
+        containerFound.delay = delays.delay;
+        containerFound.delayPatch = delays.delayPatch;
+        containerFound.delayMinor = delays.delayMinor;
+        containerFound.delayMajor = delays.delayMajor;
+        containerFound.delayFrom = delays.delayFrom;
         containerFound.changelogUrl = undefined;
         containerFound.upstreamUrl = undefined;
         containerFound.documentationUrl = undefined;
@@ -1842,7 +1961,10 @@ export class Docker extends Watcher {
 
         if (action === 'start') {
             this.destroyedContainers.delete(containerId);
-            await this.reconcileContainer(containerId);
+            const containerReport = await this.reconcileContainer(containerId);
+            if (containerReport) {
+                this.emitReconciledContainerReports([containerReport]);
+            }
         } else {
             const storedBeforeRename =
                 action === 'rename'
@@ -1998,7 +2120,7 @@ export class Docker extends Watcher {
                                     inspectLabels,
                                 ));
                         if (labelsChanged) {
-                            this.applyContainerLabels(
+                            await this.applyContainerLabels(
                                 containerFound,
                                 inspectLabels,
                             );
@@ -2038,7 +2160,13 @@ export class Docker extends Watcher {
                         if (pendingRename) {
                             this.pendingTagRenames.delete(containerId);
                         }
-                        await this.runReconcileContainer(containerId);
+                        const containerReport =
+                            await this.runReconcileContainer(containerId);
+                        if (containerReport) {
+                            this.emitReconciledContainerReports([
+                                containerReport,
+                            ]);
+                        }
                     }
                 } catch (e: any) {
                     this.log.debug(
@@ -2158,6 +2286,10 @@ export class Docker extends Watcher {
      * Watch a Container.
      */
     protected async checkContainer(container: Container) {
+        const abortReport = (report: ContainerReport): ContainerReport => {
+            this.abortedContainerReports.add(report);
+            return report;
+        };
         const discardedReport = (): ContainerReport => ({
             container: {
                 ...container,
@@ -2171,7 +2303,7 @@ export class Docker extends Watcher {
             this.isContainerDestroyed(container.id) &&
             this.usesCentralTagFilters(container)
         ) {
-            return discardedReport();
+            return abortReport(discardedReport());
         }
         const observedVersion = this.tagPolicyVersions.get(container.id);
         const before = this.getLatestTagPolicyContainer(container);
@@ -2182,7 +2314,10 @@ export class Docker extends Watcher {
                 ? this.inspectedTagPolicies.get(container) !== observedVersion
                 : this.hasDifferentTagPolicy(container, before))
         ) {
-            return { container: before ?? container, changed: false };
+            return abortReport({
+                container: before ?? container,
+                changed: false,
+            });
         }
         // Child logger for the container to process
         const logContainer = this.log.child({ container: fullName(container) });
@@ -2215,7 +2350,7 @@ export class Docker extends Watcher {
                 this.isContainerDestroyed(container.id) &&
                 this.usesCentralTagFilters(container)
             ) {
-                return discardedReport();
+                return abortReport(discardedReport());
             }
             const latest = this.getLatestTagPolicyContainer(container);
             if (
@@ -2223,7 +2358,10 @@ export class Docker extends Watcher {
                 (before && !latest && this.usesCentralTagFilters(before)) ||
                 this.hasDifferentTagPolicy(before ?? container, latest)
             ) {
-                return { container: latest ?? container, changed: false };
+                return abortReport({
+                    container: latest ?? container,
+                    changed: false,
+                });
             }
             if (this.hasDifferentTagPolicy(container, latest)) {
                 this.tagPolicyVersions.set(container.id, Symbol());
@@ -2243,10 +2381,10 @@ export class Docker extends Watcher {
             containerWithResult.error = {
                 message: errorMessage,
             };
-            return {
+            return abortReport({
                 container: containerWithResult,
                 changed: false,
-            };
+            });
         }
     }
 
@@ -2499,6 +2637,8 @@ export class Docker extends Watcher {
         // (locally built derivative); otherwise the container's own image.
         const lookupContainer = getLookupContainer(container);
         const lookupImage = lookupContainer.image;
+        const selectVersion =
+            container.labels?.[wudVersionSource] !== undefined;
         const registryProvider = getRegistry(lookupImage.registry.name);
         // "No update" means the lookup baseline tag (the upstream tag when one
         // is tracked), so that it compares equal to the local baseline.
@@ -2575,6 +2715,7 @@ export class Docker extends Watcher {
                         lookupImage,
                         tagsCandidates,
                         logContainer,
+                        selectVersion,
                     );
                     candidateTag = resolution.tag;
                     candidateRemoteDigest = resolution.remoteDigest;
@@ -2650,6 +2791,8 @@ export class Docker extends Watcher {
                         remoteDigest =
                             await registryProvider.getImageManifestDigest(
                                 imageToGetDigestFrom,
+                                undefined,
+                                selectVersion,
                             );
                     } catch (e: any) {
                         if (isNonContainerArtifactError(e)) {
@@ -2677,48 +2820,24 @@ export class Docker extends Watcher {
 
                 if (remoteDigest?.digest) {
                     result.digest = remoteDigest.digest;
-                    result.created = remoteDigest.created;
+                    result.created = remoteDigest.created ?? result.created;
                     if (remoteDigest.indexDigest) {
                         result.indexDigest = remoteDigest.indexDigest;
                     }
                 }
 
                 if (remoteDigest?.version !== 1) {
-                    // Symmetrical resolution for multi-arch images:
-                    // If local repo digest already matches the remote index digest OR remote leaf digest,
-                    // the local container is already running the exact same image content.
-                    if (
-                        remoteDigest?.indexDigest &&
-                        container.image.digest.repo === remoteDigest.indexDigest
-                    ) {
-                        container.image.digest.value = remoteDigest.digest;
-                    } else if (
-                        container.image.digest.repo === remoteDigest.digest
-                    ) {
-                        container.image.digest.value = remoteDigest.digest;
-                    } else {
-                        // Regular v2 manifest => Get manifest digest
-                        try {
-                            const digestV2 =
-                                await registryProvider.getImageManifestDigest(
-                                    imageToGetDigestFrom,
-                                    container.image.digest.repo,
-                                );
-                            container.image.digest.value =
-                                digestV2?.digest || container.image.digest.repo;
-                        } catch (e: any) {
-                            const errorDetail = formatErrorMessage(e);
-                            if (
-                                logContainer &&
-                                typeof logContainer.debug === 'function'
-                            ) {
-                                logContainer.debug(
-                                    `Unable to resolve manifest digest for local repo digest ${container.image.digest.repo} (${errorDetail}), falling back to repo digest`,
-                                );
-                            }
-                            container.image.digest.value =
-                                container.image.digest.repo;
-                        }
+                    const localResolution = await resolveLocalManifestDigest(
+                        registryProvider,
+                        container,
+                        imageToGetDigestFrom,
+                        remoteDigest,
+                        result,
+                        candidateTag,
+                        logContainer,
+                    );
+                    if (!localResolution.resolved) {
+                        return result;
                     }
                 } else {
                     // Legacy v1 image => take Image digest as reference for comparison.
@@ -2853,18 +2972,25 @@ export class Docker extends Watcher {
         }
         const effectiveTransformTags =
             transformTags ?? containerLabels[wudTagTransform];
+        const source = containerLabels[wudVersionSource];
         const stack =
             containerLabels[wudStack] ||
             containerLabels[dockerComposeProject] ||
             containerLabels['com.docker.compose.project'] ||
             undefined;
-        const delay =
-            containerLabels[wudWatchDelay] ||
-            containerLabels[wudTagDelay] ||
-            this.configuration.delay;
-        const delayFrom = this.resolveDelayFrom(
-            containerLabels[wudWatchDelayFrom] || this.configuration.delayfrom,
-        );
+        const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
+            this.resolveContainerDelays(
+                {
+                    delay:
+                        containerLabels[wudWatchDelay] ||
+                        containerLabels[wudTagDelay],
+                    delayPatch: containerLabels[wudWatchDelayPatch],
+                    delayMinor: containerLabels[wudWatchDelayMinor],
+                    delayMajor: containerLabels[wudWatchDelayMajor],
+                    delayFrom: containerLabels[wudWatchDelayFrom],
+                },
+                this.configuration,
+            );
 
         // Is container already in store? just return it :)
         // One-shot mode: never read from the store (not initialized).
@@ -2930,6 +3056,14 @@ export class Docker extends Watcher {
                         `Container ${containerInStore.id} upstream registry (${storeUpstreamRegistryName}) is no longer registered, re-evaluating container`,
                     );
                 }
+            } else if (
+                labelsProvided &&
+                (source !== containerInStore.labels?.[wudVersionSource] ||
+                    (source !== undefined &&
+                        getImmutableImageRef(container) !==
+                            containerInStore.image.id))
+            ) {
+                discardStoredResult = true;
             } else if (upstreamChanged) {
                 discardStoredResult = true;
                 if (this.log && typeof this.log.info === 'function') {
@@ -2970,6 +3104,18 @@ export class Docker extends Watcher {
                         containerInStore.delay = delay;
                         isUpdated = true;
                     }
+                    if (containerInStore.delayPatch !== delayPatch) {
+                        containerInStore.delayPatch = delayPatch;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMinor !== delayMinor) {
+                        containerInStore.delayMinor = delayMinor;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMajor !== delayMajor) {
+                        containerInStore.delayMajor = delayMajor;
+                        isUpdated = true;
+                    }
                 } else {
                     if (stack && !containerInStore.stack) {
                         containerInStore.stack = stack;
@@ -2977,6 +3123,27 @@ export class Docker extends Watcher {
                     }
                     if (delay && containerInStore.delay !== delay) {
                         containerInStore.delay = delay;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayPatch !== undefined &&
+                        containerInStore.delayPatch !== delayPatch
+                    ) {
+                        containerInStore.delayPatch = delayPatch;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayMinor !== undefined &&
+                        containerInStore.delayMinor !== delayMinor
+                    ) {
+                        containerInStore.delayMinor = delayMinor;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayMajor !== undefined &&
+                        containerInStore.delayMajor !== delayMajor
+                    ) {
+                        containerInStore.delayMajor = delayMajor;
                         isUpdated = true;
                     }
                 }
@@ -3058,7 +3225,7 @@ export class Docker extends Watcher {
                         )),
                 );
                 if (refreshLabels) {
-                    this.applyContainerLabels(
+                    await this.applyContainerLabels(
                         containerInStore,
                         containerLabels,
                     );
@@ -3191,6 +3358,18 @@ export class Docker extends Watcher {
                         containerInStore.delay = delay;
                         isUpdated = true;
                     }
+                    if (containerInStore.delayPatch !== delayPatch) {
+                        containerInStore.delayPatch = delayPatch;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMinor !== delayMinor) {
+                        containerInStore.delayMinor = delayMinor;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMajor !== delayMajor) {
+                        containerInStore.delayMajor = delayMajor;
+                        isUpdated = true;
+                    }
                 } else {
                     if (stack && containerInStore.stack !== stack) {
                         containerInStore.stack = stack;
@@ -3198,6 +3377,27 @@ export class Docker extends Watcher {
                     }
                     if (delay && containerInStore.delay !== delay) {
                         containerInStore.delay = delay;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayPatch !== undefined &&
+                        containerInStore.delayPatch !== delayPatch
+                    ) {
+                        containerInStore.delayPatch = delayPatch;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayMinor !== undefined &&
+                        containerInStore.delayMinor !== delayMinor
+                    ) {
+                        containerInStore.delayMinor = delayMinor;
+                        isUpdated = true;
+                    }
+                    if (
+                        delayMajor !== undefined &&
+                        containerInStore.delayMajor !== delayMajor
+                    ) {
+                        containerInStore.delayMajor = delayMajor;
                         isUpdated = true;
                     }
                 }
@@ -3294,13 +3494,7 @@ export class Docker extends Watcher {
         const variant = image.Variant;
         const created = image.Created;
         const imageId = image.Id;
-        const rawVersion =
-            image.Config?.Labels?.['org.opencontainers.image.version'] ||
-            image.ContainerConfig?.Labels?.['org.opencontainers.image.version'];
-        const version =
-            typeof rawVersion === 'string' && rawVersion.trim() !== ''
-                ? rawVersion.trim()
-                : undefined;
+        const version = imageVersion(image, imageRefToInspect, source);
 
         // Parse image to get registry, organization...
         let imageNameToParse = container.Config?.Image || container.Image;
@@ -3459,6 +3653,9 @@ export class Docker extends Watcher {
             watcher: this.name,
             stack,
             delay,
+            delayPatch,
+            delayMinor,
+            delayMajor,
             delayFrom,
             ...resolveContainerTagFilters(
                 configuredFilters,

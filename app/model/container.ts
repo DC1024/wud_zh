@@ -7,20 +7,41 @@ import * as tag from '../tag';
 
 const log = logger.child({ component: 'model-container' });
 
-const uriSchema = joi.string().uri();
 const httpUriSchema = joi.string().uri({ scheme: ['http', 'https'] });
 
 /**
- * Validate whether a string is a valid URI.
+ * Validate whether a string is a valid HTTP(S) URI.
  *
  * @param uri string | undefined | null
  * @returns boolean
  */
 export function isValidUri(uri: string | undefined | null): boolean {
-    if (!uri || typeof uri !== 'string' || uri.trim() === '') {
+    if (!uri || typeof uri !== 'string') {
         return false;
     }
-    return !uriSchema.validate(uri.trim()).error;
+    const trimmed = uri.trim();
+    if (trimmed === '') {
+        return false;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return false;
+        }
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+    }
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
+        return false;
+    }
+    return !httpUriSchema.validate(trimmed).error;
 }
 
 /**
@@ -186,6 +207,9 @@ export interface Container {
     upstreamUrl?: string;
     stack?: string;
     delay?: string;
+    delayPatch?: string;
+    delayMinor?: string;
+    delayMajor?: string;
     /** Start of the cool-down: image creation date (default) or first detection. */
     delayFrom?: ContainerDelayFrom;
     isCoolingDown?: boolean;
@@ -289,11 +313,14 @@ const schema = joi.object({
     status: joi.string().default('unknown'),
     watcher: joi.string().min(1).required(),
     isOfficial: joi.boolean().default(false),
-    documentationUrl: joi.string().uri().optional().allow(''),
-    changelogUrl: joi.string().uri().optional().allow(''),
-    upstreamUrl: joi.string().uri().optional().allow(''),
+    documentationUrl: httpUriSchema.optional().allow(''),
+    changelogUrl: httpUriSchema.optional().allow(''),
+    upstreamUrl: httpUriSchema.optional().allow(''),
     stack: joi.string().allow('').optional(),
     delay: joi.string().allow('', null).optional(),
+    delayPatch: joi.string().allow('', null).optional(),
+    delayMinor: joi.string().allow('', null).optional(),
+    delayMajor: joi.string().allow('', null).optional(),
     delayFrom: joi
         .string()
         .lowercase()
@@ -307,7 +334,7 @@ const schema = joi.object({
     excludeTags: joi.string(),
     transformTags: joi.string(),
     linkTemplate: joi.string(),
-    link: joi.string(),
+    link: httpUriSchema.optional().allow(''),
     triggerInclude: joi.string(),
     triggerExclude: joi.string(),
     snoozedVersion: joi.string().allow('', null).optional(),
@@ -364,8 +391,8 @@ const schema = joi.object({
         created: joi.string().isoDate(),
         detectedAt: joi.string().isoDate(),
         version: joi.string(),
-        link: joi.string(),
-        changelogUrl: joi.string().uri().optional().allow(''),
+        link: httpUriSchema.optional().allow(''),
+        changelogUrl: httpUriSchema.optional().allow(''),
         preloaded: joi.boolean().optional(),
         candidates: joi
             .object({
@@ -824,17 +851,38 @@ export function resolveContainerMetadata(container: Container): Container {
     }
     container.changelogUrl = resolvedChangelog || undefined;
 
-    if (container.result && container.result.tag && rawChangelog) {
-        let candidateChangelog = renderLinkTemplate(
-            rawChangelog,
-            container,
-            container.result.tag,
-        );
-        if (candidateChangelog && !isValidUri(candidateChangelog)) {
-            candidateChangelog = undefined;
+    if (container.result) {
+        if (container.result.tag && rawChangelog) {
+            let candidateChangelog = renderLinkTemplate(
+                rawChangelog,
+                container,
+                container.result.tag,
+            );
+            if (candidateChangelog && !isValidUri(candidateChangelog)) {
+                candidateChangelog = undefined;
+            }
+            if (candidateChangelog) {
+                container.result.changelogUrl = candidateChangelog;
+            }
         }
-        if (candidateChangelog) {
-            container.result.changelogUrl = candidateChangelog;
+        if (
+            container.result.changelogUrl &&
+            !isValidUri(container.result.changelogUrl)
+        ) {
+            container.result.changelogUrl = undefined;
+        }
+        const resultLinkDescriptor = Object.getOwnPropertyDescriptor(
+            container.result,
+            'link',
+        );
+        if (
+            (!resultLinkDescriptor ||
+                resultLinkDescriptor.writable ||
+                resultLinkDescriptor.set) &&
+            container.result.link &&
+            !isValidUri(container.result.link)
+        ) {
+            container.result.link = undefined;
         }
     }
 
@@ -923,13 +971,19 @@ export function resolveContainerMetadata(container: Container): Container {
     container.documentationUrl = resolvedDoc || undefined;
 
     // 5. Historical link fallback: documentationUrl || upstreamUrl || link
-    if (!container.linkTemplate) {
-        const descriptor = Object.getOwnPropertyDescriptor(container, 'link');
-        if (!descriptor || descriptor.writable || descriptor.set) {
+    const descriptor = Object.getOwnPropertyDescriptor(container, 'link');
+    if (!descriptor || descriptor.writable || descriptor.set) {
+        if (!container.linkTemplate) {
+            const validExistingLink =
+                typeof container.link === 'string' && isValidUri(container.link)
+                    ? container.link.trim()
+                    : undefined;
             container.link =
                 container.documentationUrl ||
                 container.upstreamUrl ||
-                container.link;
+                validExistingLink;
+        } else if (container.link && !isValidUri(container.link)) {
+            container.link = undefined;
         }
     }
 
@@ -945,11 +999,12 @@ function getLink(container: Container, originalTagValue: string) {
     if (!container || !container.linkTemplate) {
         return undefined;
     }
-    return renderLinkTemplate(
+    const rendered = renderLinkTemplate(
         container.linkTemplate,
         container,
         originalTagValue,
     );
+    return rendered && isValidUri(rendered) ? rendered : undefined;
 }
 
 /**
@@ -994,7 +1049,7 @@ function isCandidateUpdateAvailable(container: Container): boolean {
 
     // Compare digests if we have them
     if (
-        container.image.digest.watch &&
+        container.image.digest?.watch &&
         container.image.digest.value !== undefined &&
         container.result.digest !== undefined
     ) {
@@ -1080,6 +1135,158 @@ function getCooldownStart(container: Container): number | undefined {
 }
 
 /**
+ * Compute the candidate update kind independently of `container.updateAvailable`
+ * so cooldown evaluation can inspect `semverDiff` without triggering recursion.
+ */
+function computeCandidateUpdateKind(container: Container): ContainerUpdateKind {
+    const updateKind: ContainerUpdateKind = {
+        kind: 'unknown',
+        localValue: undefined,
+        remoteValue: undefined,
+        semverDiff: undefined,
+    };
+    if (container.image === undefined || container.result === undefined) {
+        return updateKind;
+    }
+
+    if (
+        container.result.tag !== undefined &&
+        container.result.tag !== null &&
+        container.result.tag !== '' &&
+        getBaselineTag(container) !== container.result.tag
+    ) {
+        updateKind.kind = 'tag';
+        let semverDiffWud: ContainerUpdateKind['semverDiff'] = 'unknown';
+        const isSemver = container.image.tag?.semver;
+        if (isSemver) {
+            const semverDiff = diffSemver(
+                transformTag(
+                    container.transformTags,
+                    getBaselineTag(container),
+                    container,
+                ),
+                transformTag(
+                    container.transformTags,
+                    container.result.tag,
+                    container,
+                ),
+            );
+            switch (semverDiff) {
+                case 'major':
+                case 'premajor':
+                    semverDiffWud = 'major';
+                    break;
+                case 'minor':
+                case 'preminor':
+                    semverDiffWud = 'minor';
+                    break;
+                case 'patch':
+                case 'prepatch':
+                    semverDiffWud = 'patch';
+                    break;
+                case 'prerelease':
+                    semverDiffWud = 'prerelease';
+                    break;
+                default:
+                    semverDiffWud = 'unknown';
+            }
+        }
+        updateKind.localValue = container.image.tag.value;
+        updateKind.remoteValue = container.result.tag;
+        updateKind.semverDiff = semverDiffWud;
+    } else if (
+        container.image.digest &&
+        container.image.digest.value !== container.result.digest
+    ) {
+        updateKind.kind = 'digest';
+        updateKind.localValue = container.image.digest.value;
+        updateKind.remoteValue = container.result.digest;
+        if (
+            container.image.version !== undefined &&
+            container.image.version !== null &&
+            container.image.version !== '' &&
+            container.result.version !== undefined &&
+            container.result.version !== null &&
+            container.result.version !== ''
+        ) {
+            try {
+                const v1 = parseSemver(container.image.version);
+                const v2 = parseSemver(container.result.version);
+                if (!v1 || !v2) {
+                    updateKind.semverDiff = 'unknown';
+                } else {
+                    const rawDiff = diffSemver(
+                        container.image.version,
+                        container.result.version,
+                    );
+                    if (rawDiff) {
+                        switch (rawDiff) {
+                            case 'major':
+                            case 'premajor':
+                                updateKind.semverDiff = 'major';
+                                break;
+                            case 'minor':
+                            case 'preminor':
+                                updateKind.semverDiff = 'minor';
+                                break;
+                            case 'patch':
+                            case 'prepatch':
+                                updateKind.semverDiff = 'patch';
+                                break;
+                            case 'prerelease':
+                                updateKind.semverDiff = 'prerelease';
+                                break;
+                            default:
+                                updateKind.semverDiff = 'unknown';
+                        }
+                    } else if (semver.eq(v1, v2)) {
+                        updateKind.semverDiff = 'rebuild';
+                    } else {
+                        updateKind.semverDiff = 'unknown';
+                    }
+                }
+            } catch {
+                updateKind.semverDiff = 'unknown';
+            }
+        }
+    }
+
+    return updateKind;
+}
+
+/**
+ * Resolve the effective cool-down delay in milliseconds for a container based on
+ * the candidate update's SemVer diff (`patch`, `minor`, `major`), falling back to
+ * the generic `delay` when no specific delay applies or is configured.
+ * Note: an explicit `0s` returns `0` (not `undefined`) and does NOT fall back.
+ */
+export function resolveEffectiveDelayMs(
+    container: Container,
+): number | undefined {
+    if (isCandidateUpdateAvailable(container)) {
+        const { semverDiff } = computeCandidateUpdateKind(container);
+        let specificMs: number | undefined;
+        switch (semverDiff) {
+            case 'patch':
+                specificMs = parseDurationMs(container.delayPatch);
+                break;
+            case 'minor':
+                specificMs = parseDurationMs(container.delayMinor);
+                break;
+            case 'major':
+                specificMs = parseDurationMs(container.delayMajor);
+                break;
+            default:
+                specificMs = undefined;
+        }
+        if (specificMs !== undefined) {
+            return specificMs;
+        }
+    }
+    return parseDurationMs(container.delay);
+}
+
+/**
  * Computed function to check whether there is an update.
  * @param container
  * @returns {boolean}
@@ -1088,11 +1295,11 @@ function addUpdateAvailableProperty(container: Container) {
     Object.defineProperty(container, 'coolingDownUntil', {
         enumerable: true,
         get(this: Container) {
-            if (!this.delay || !this.result) {
+            if (!this.result) {
                 return undefined;
             }
-            const delayMs = parseDurationMs(this.delay);
-            if (delayMs === undefined) {
+            const delayMs = resolveEffectiveDelayMs(this);
+            if (delayMs === undefined || delayMs <= 0) {
                 return undefined;
             }
             const start = getCooldownStart(this);
@@ -1149,8 +1356,13 @@ function addLinkProperty(container: Container) {
                 // No-op setter to avoid 'only a getter' errors
             },
         });
-    } else if (!container.link) {
+    } else {
+        const validExistingLink =
+            typeof container.link === 'string' && isValidUri(container.link)
+                ? container.link.trim()
+                : undefined;
         container.link =
+            validExistingLink ||
             container.documentationUrl ||
             container.upstreamUrl ||
             container.changelogUrl;
@@ -1163,6 +1375,10 @@ function addLinkProperty(container: Container) {
         );
         const rawResultLink =
             descriptor && !descriptor.get ? descriptor.value : undefined;
+        const validRawResultLink =
+            typeof rawResultLink === 'string' && isValidUri(rawResultLink)
+                ? rawResultLink.trim()
+                : undefined;
 
         Object.defineProperty(container.result, 'link', {
             enumerable: true,
@@ -1174,7 +1390,7 @@ function addLinkProperty(container: Container) {
                         : undefined) ||
                     container.result?.changelogUrl ||
                     container.changelogUrl ||
-                    rawResultLink
+                    validRawResultLink
                 );
             },
             set(_val: string) {
@@ -1193,132 +1409,19 @@ function addUpdateKindProperty(container: Container) {
     Object.defineProperty(container, 'updateKind', {
         enumerable: true,
         get(this: Container) {
-            const updateKind: ContainerUpdateKind = {
-                kind: 'unknown',
-                localValue: undefined,
-                remoteValue: undefined,
-                semverDiff: undefined,
-            };
             if (
-                container.image === undefined ||
-                container.result === undefined
+                this.image === undefined ||
+                this.result === undefined ||
+                !this.updateAvailable
             ) {
-                return updateKind;
+                return {
+                    kind: 'unknown',
+                    localValue: undefined,
+                    remoteValue: undefined,
+                    semverDiff: undefined,
+                };
             }
-            if (!container.updateAvailable) {
-                return updateKind;
-            }
-
-            if (
-                container.image !== undefined &&
-                container.result !== undefined &&
-                container.updateAvailable
-            ) {
-                if (
-                    container.result.tag !== undefined &&
-                    container.result.tag !== null &&
-                    container.result.tag !== '' &&
-                    getBaselineTag(container) !== container.result.tag
-                ) {
-                    updateKind.kind = 'tag';
-                    let semverDiffWud: ContainerUpdateKind['semverDiff'] =
-                        'unknown';
-                    const isSemver = container.image.tag.semver;
-                    if (isSemver) {
-                        const semverDiff = diffSemver(
-                            transformTag(
-                                container.transformTags,
-                                getBaselineTag(container),
-                                container,
-                            ),
-                            transformTag(
-                                container.transformTags,
-                                container.result.tag,
-                                container,
-                            ),
-                        );
-                        switch (semverDiff) {
-                            case 'major':
-                            case 'premajor':
-                                semverDiffWud = 'major';
-                                break;
-                            case 'minor':
-                            case 'preminor':
-                                semverDiffWud = 'minor';
-                                break;
-                            case 'patch':
-                            case 'prepatch':
-                                semverDiffWud = 'patch';
-                                break;
-                            case 'prerelease':
-                                semverDiffWud = 'prerelease';
-                                break;
-                            default:
-                                semverDiffWud = 'unknown';
-                        }
-                    }
-                    updateKind.localValue = container.image.tag.value;
-                    updateKind.remoteValue = container.result.tag;
-                    updateKind.semverDiff = semverDiffWud;
-                } else if (
-                    container.image.digest &&
-                    container.image.digest.value !== container.result.digest
-                ) {
-                    updateKind.kind = 'digest';
-                    updateKind.localValue = container.image.digest.value;
-                    updateKind.remoteValue = container.result.digest;
-                    if (
-                        container.image.version !== undefined &&
-                        container.image.version !== null &&
-                        container.image.version !== '' &&
-                        container.result.version !== undefined &&
-                        container.result.version !== null &&
-                        container.result.version !== ''
-                    ) {
-                        try {
-                            const v1 = parseSemver(container.image.version);
-                            const v2 = parseSemver(container.result.version);
-                            if (!v1 || !v2) {
-                                updateKind.semverDiff = 'unknown';
-                            } else {
-                                const rawDiff = diffSemver(
-                                    container.image.version,
-                                    container.result.version,
-                                );
-                                if (rawDiff) {
-                                    switch (rawDiff) {
-                                        case 'major':
-                                        case 'premajor':
-                                            updateKind.semverDiff = 'major';
-                                            break;
-                                        case 'minor':
-                                        case 'preminor':
-                                            updateKind.semverDiff = 'minor';
-                                            break;
-                                        case 'patch':
-                                        case 'prepatch':
-                                            updateKind.semverDiff = 'patch';
-                                            break;
-                                        case 'prerelease':
-                                            updateKind.semverDiff =
-                                                'prerelease';
-                                            break;
-                                        default:
-                                            updateKind.semverDiff = 'unknown';
-                                    }
-                                } else if (semver.eq(v1, v2)) {
-                                    updateKind.semverDiff = 'rebuild';
-                                } else {
-                                    updateKind.semverDiff = 'unknown';
-                                }
-                            }
-                        } catch {
-                            updateKind.semverDiff = 'unknown';
-                        }
-                    }
-                }
-            }
-            return updateKind;
+            return computeCandidateUpdateKind(this);
         },
     });
 }

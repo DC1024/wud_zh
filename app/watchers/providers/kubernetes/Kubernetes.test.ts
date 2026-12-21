@@ -1606,6 +1606,40 @@ describe('Kubernetes Watcher', () => {
             expect(report.changed).toBe(false);
         });
 
+        test('per-container source changes invalidate cached Kubernetes versions without reading annotations as image settings', async () => {
+            const annotations = {
+                'getwud.app/version.source': 'label:build',
+                'wud/version.source.nginx': 'env:VERSION',
+                'app.kubernetes.io/version': '4.0',
+                build: '3.0',
+            };
+            const map = () =>
+                kubernetes.mapWorkloadContainerToWudContainer(
+                    {
+                        kind: 'Deployment',
+                        namespace: 'default',
+                        name: 'web',
+                        annotations,
+                    },
+                    { name: 'nginx', image: 'nginx:1.27' },
+                    'amd64',
+                );
+            const current = await map();
+            expect(current.labels['wud.version.source']).toBe('env:VERSION');
+            expect(current.image.version).toBeUndefined();
+            expect(annotations).not.toHaveProperty('wud.version.source');
+            current.image.version = '1.0';
+            current.result.version = '2.0';
+            storeContainer.getContainer.mockReturnValue(current);
+            delete annotations['wud/version.source.nginx'];
+            const changed = await map();
+            expect(changed.labels['wud.version.source']).toBe('label:build');
+            expect(changed.image.version).toBeUndefined();
+            expect(changed.result.version).toBeUndefined();
+            delete annotations['getwud.app/version.source'];
+            expect((await map()).image.version).toBe('4.0');
+        });
+
         test('should update container watcher in store when watcher name changed in mapWorkloadContainerToWudContainer', async () => {
             const existing = {
                 id: 'k8s_default_Deployment_web_nginx',
@@ -1939,6 +1973,135 @@ describe('Kubernetes Watcher', () => {
             await kubernetes.watch();
 
             expect(storeContainer.getContainers).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('Per-SemVer-kind cool-down delays (#1667)', () => {
+        test('validates delay* and delayfrom in Kubernetes Joi schema', () => {
+            const schema = kubernetes.getConfigurationSchema();
+            expect(
+                schema.validate({
+                    delay: '1d',
+                    delaypatch: '0s',
+                    delayminor: '3d',
+                    delaymajor: '7d',
+                    delayfrom: 'detected',
+                }).error,
+            ).toBeUndefined();
+            expect(
+                schema.validate({ delaypatch: 'invalid' }).error,
+            ).toBeDefined();
+            expect(
+                schema.validate({ delayfrom: 'unknown' }).error,
+            ).toBeDefined();
+        });
+
+        test('supports workload-level, per-container annotations, watcher defaults, and store-hit updates', async () => {
+            registry.getState.mockReturnValue({
+                registry: {
+                    hub: {
+                        getId: () => 'hub',
+                        match: () => true,
+                        normalizeImage: (img: any) => img,
+                        shouldWatchDigest: () => false,
+                    },
+                },
+            });
+            await kubernetes.register('watcher', 'kubernetes', 'test', {
+                delay: '1d',
+                delaypatch: '6h',
+                delayminor: '2d',
+                delaymajor: '7d',
+                delayfrom: 'created',
+            });
+
+            const workload = {
+                kind: 'Deployment' as const,
+                namespace: 'prod',
+                name: 'api',
+                annotations: {
+                    'getwud.app/watch.delay.patch': '0s',
+                    'getwud.app/watch.delay.major.sidecar': '14d',
+                    'getwud.app/watch.delay.from.sidecar': 'detected',
+                },
+                containers: [
+                    { name: 'app', image: 'nginx:1.27.0' },
+                    { name: 'sidecar', image: 'envoy:1.30.0' },
+                ],
+            };
+
+            storeContainer.getContainer.mockReturnValue(undefined);
+
+            const appContainer =
+                await kubernetes.mapWorkloadContainerToWudContainer(
+                    workload,
+                    workload.containers[0],
+                    'amd64',
+                );
+            expect(appContainer.delay).toBe('1d');
+            expect(appContainer.delayPatch).toBe('0s');
+            expect(appContainer.delayMinor).toBe('2d');
+            expect(appContainer.delayMajor).toBe('7d');
+            expect(appContainer.delayFrom).toBe('created');
+
+            const sidecarContainer =
+                await kubernetes.mapWorkloadContainerToWudContainer(
+                    workload,
+                    workload.containers[1],
+                    'amd64',
+                );
+            expect(sidecarContainer.delay).toBe('1d');
+            expect(sidecarContainer.delayPatch).toBe('0s');
+            expect(sidecarContainer.delayMinor).toBe('2d');
+            expect(sidecarContainer.delayMajor).toBe('14d');
+            expect(sidecarContainer.delayFrom).toBe('detected');
+
+            // Store-hit update: annotation adds watch.delay=12h (overrides watcher per-kind defaults)
+            storeContainer.getContainer.mockReturnValue(appContainer);
+            storeContainer.updateContainer.mockClear();
+            const updatedWorkload = {
+                ...workload,
+                annotations: {
+                    'getwud.app/watch.delay': '12h',
+                },
+            };
+            const updatedApp =
+                await kubernetes.mapWorkloadContainerToWudContainer(
+                    updatedWorkload,
+                    workload.containers[0],
+                    'amd64',
+                );
+            expect(updatedApp.delay).toBe('12h');
+            expect(updatedApp.delayPatch).toBeUndefined();
+            expect(updatedApp.delayMinor).toBeUndefined();
+            expect(updatedApp.delayMajor).toBeUndefined();
+            expect(storeContainer.updateContainer).toHaveBeenCalledTimes(1);
+        });
+
+        test('mapContainerToContainerReport evaluates updateAvailable on stored container (for delayFrom=detected)', async () => {
+            await kubernetes.register('watcher', 'kubernetes', 'test', {});
+            const containerInDb = {
+                id: 'k8s-detected',
+                updateAvailable: false,
+                isCoolingDown: true,
+                resultChanged: jest.fn().mockReturnValue(false),
+            } as any;
+            const containerWithResult = {
+                id: 'k8s-detected',
+                updateAvailable: false,
+            } as any;
+            const storedUpdated = {
+                id: 'k8s-detected',
+                updateAvailable: true,
+                isCoolingDown: false,
+            } as any;
+            storeContainer.getContainer.mockReturnValue(containerInDb);
+            storeContainer.updateContainer.mockReturnValue(storedUpdated);
+
+            const report =
+                kubernetes.mapContainerToContainerReport(containerWithResult);
+            expect(report.container).toBe(storedUpdated);
+            expect(report.changed).toBe(true);
         });
     });
 });

@@ -1,8 +1,15 @@
 // @ts-nocheck
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import {
     SELF_CONTAINER_ID_ENV,
+    SELF_UPDATE_HELPER_NAME,
     SELF_UPDATE_PAYLOAD_ENV,
+    SELF_UPDATE_PRUNE_LABEL,
+    buildDockerOptionsFromPayload,
     buildTemporaryName,
+    cleanupSelfUpdateHelper,
     getSelfContainerId,
     isRunningInContainer,
     isSelfContainer,
@@ -559,6 +566,228 @@ describe('runSelfUpdate', () => {
         ).resolves.toBeUndefined();
         expect(calls).toContain('remove-old');
     });
+
+    test('should fall back to sequential network attachment when multi-network create fails', async () => {
+        const { dockerApi, oldContainer, newContainer, calls } =
+            buildSelfUpdateMocks();
+        const connectCalls = [];
+        dockerApi.getNetwork = jest.fn((networkName) => ({
+            connect: jest.fn((connectPayload) => {
+                connectCalls.push({ networkName, connectPayload });
+                return Promise.resolve();
+            }),
+        }));
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            )
+            .mockResolvedValueOnce({ ...newContainer, id: 'new-temp-id' });
+
+        const multiNetPayload = {
+            ...payload,
+            createOptions: {
+                ...payload.createOptions,
+                HostConfig: { NetworkMode: 'net_a' },
+                NetworkingConfig: {
+                    EndpointsConfig: {
+                        net_a: { Aliases: ['wud'] },
+                        net_b: { Aliases: ['wud-b'] },
+                    },
+                },
+            },
+        };
+
+        await expect(
+            runSelfUpdate(multiNetPayload, dockerApi, log),
+        ).resolves.toBeUndefined();
+
+        expect(dockerApi.createContainer).toHaveBeenCalledTimes(2);
+        expect(
+            Object.keys(
+                dockerApi.createContainer.mock.calls[1][0].NetworkingConfig
+                    .EndpointsConfig,
+            ),
+        ).toEqual(['net_a']);
+        expect(connectCalls).toEqual([
+            {
+                networkName: 'net_b',
+                connectPayload: {
+                    Container: 'new-temp-id',
+                    EndpointConfig: { Aliases: ['wud-b'] },
+                },
+            },
+        ]);
+        expect(calls).toEqual([
+            'stop-old',
+            'start-new',
+            'remove-old',
+            'rename-new',
+        ]);
+        expect(oldContainer.stop).toHaveBeenCalledTimes(1);
+    });
+
+    test('should not use multi-network fallback when multinetworkfallback is false', async () => {
+        const { dockerApi, oldContainer } = buildSelfUpdateMocks();
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            );
+
+        await expect(
+            runSelfUpdate(
+                {
+                    ...payload,
+                    multinetworkfallback: false,
+                    createOptions: {
+                        ...payload.createOptions,
+                        NetworkingConfig: {
+                            EndpointsConfig: { net_a: {}, net_b: {} },
+                        },
+                    },
+                },
+                dockerApi,
+                log,
+            ),
+        ).rejects.toThrow('cannot be connected to network endpoints');
+
+        expect(dockerApi.createContainer).toHaveBeenCalledTimes(1);
+        expect(oldContainer.stop).not.toHaveBeenCalled();
+    });
+
+    test('should clean up partially created container if secondary network connect fails', async () => {
+        const { dockerApi, oldContainer, newContainer } =
+            buildSelfUpdateMocks();
+        dockerApi.getNetwork = jest.fn(() => ({
+            connect: jest.fn().mockRejectedValue(new Error('connect boom')),
+        }));
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            )
+            .mockResolvedValueOnce({ ...newContainer, id: 'partial-id' });
+
+        await expect(
+            runSelfUpdate(
+                {
+                    ...payload,
+                    createOptions: {
+                        ...payload.createOptions,
+                        HostConfig: { NetworkMode: 'net_a' },
+                        NetworkingConfig: {
+                            EndpointsConfig: { net_a: {}, net_b: {} },
+                        },
+                    },
+                },
+                dockerApi,
+                log,
+            ),
+        ).rejects.toThrow('connect boom');
+
+        expect(newContainer.remove).toHaveBeenCalledWith({ force: true });
+        expect(oldContainer.stop).not.toHaveBeenCalled();
+    });
+});
+
+describe('buildDockerOptionsFromPayload', () => {
+    test('returns socketPath options when only socketPath is set', () => {
+        expect(
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                socketPath: '/var/run/docker.sock',
+                healthTimeoutMs: 5000,
+            }),
+        ).toEqual({ socketPath: '/var/run/docker.sock' });
+    });
+
+    test('returns host options without port or socketPath when host is set alone', () => {
+        expect(
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'socket-proxy',
+                healthTimeoutMs: 5000,
+            }),
+        ).toEqual({ host: 'socket-proxy' });
+    });
+
+    test('reads mTLS files when host, port, and TLS cert paths are set and ignores socketPath', () => {
+        const readFile = jest.fn((filePath) => Buffer.from(`pem:${filePath}`));
+        const options = buildDockerOptionsFromPayload(
+            {
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                socketPath: '/var/run/docker.sock',
+                host: 'docker-tls.local',
+                port: 2376,
+                cafile: '/certs/ca.pem',
+                certfile: '/certs/cert.pem',
+                keyfile: '/certs/key.pem',
+                healthTimeoutMs: 5000,
+            },
+            readFile,
+        );
+
+        expect(options).toEqual({
+            host: 'docker-tls.local',
+            port: 2376,
+            ca: Buffer.from('pem:/certs/ca.pem'),
+            cert: Buffer.from('pem:/certs/cert.pem'),
+            key: Buffer.from('pem:/certs/key.pem'),
+        });
+        expect(options).not.toHaveProperty('socketPath');
+        expect(readFile).toHaveBeenCalledTimes(3);
+    });
+
+    test('reads TLS files using default fs.readFileSync and throws when missing', () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wud-self-'));
+        const caPath = path.join(tempDir, 'ca.pem');
+        fs.writeFileSync(caPath, 'CA-DATA');
+        try {
+            const options = buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'docker-tls.local',
+                port: 2376,
+                cafile: caPath,
+                healthTimeoutMs: 5000,
+            });
+            expect(options.ca).toEqual(Buffer.from('CA-DATA'));
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+
+        expect(() =>
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'docker-tls.local',
+                cafile: '/non-existent/ca.pem',
+                healthTimeoutMs: 5000,
+            }),
+        ).toThrow();
+    });
+
+    test('throws when both host and socketPath are missing', () => {
+        expect(() =>
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                healthTimeoutMs: 5000,
+            }),
+        ).toThrow(
+            'Invalid self-update payload: missing both host and socketPath',
+        );
+    });
 });
 
 describe('readSelfUpdatePayload', () => {
@@ -572,5 +801,352 @@ describe('readSelfUpdatePayload', () => {
                 [SELF_UPDATE_PAYLOAD_ENV]: JSON.stringify(payload),
             }),
         ).toEqual(payload);
+    });
+});
+
+describe('cleanupSelfUpdateHelper', () => {
+    const buildCleanupMocks = ({
+        inspectResponses = [],
+        removeContainerError = null,
+        removeImageError = null,
+        selfImageId = 'sha256:new-wud-image',
+    } = {}) => {
+        const helperRemove = jest.fn(() =>
+            removeContainerError
+                ? Promise.reject(removeContainerError)
+                : Promise.resolve(),
+        );
+        const helperInspect = jest.fn();
+        if (inspectResponses.length === 0) {
+            helperInspect.mockRejectedValue(
+                Object.assign(new Error('No such container'), {
+                    statusCode: 404,
+                }),
+            );
+        } else {
+            inspectResponses.forEach((resp) => {
+                if (resp instanceof Error) {
+                    helperInspect.mockRejectedValueOnce(resp);
+                } else {
+                    helperInspect.mockResolvedValueOnce(resp);
+                }
+            });
+            const last = inspectResponses[inspectResponses.length - 1];
+            if (last instanceof Error) {
+                helperInspect.mockRejectedValue(last);
+            } else {
+                helperInspect.mockResolvedValue(last);
+            }
+        }
+
+        const imageRemove = jest.fn(() =>
+            removeImageError
+                ? Promise.reject(removeImageError)
+                : Promise.resolve(),
+        );
+
+        const selfInspect = jest.fn(() =>
+            Promise.resolve({ Id: FULL_ID, Image: selfImageId }),
+        );
+
+        const dockerApi = {
+            getContainer: jest.fn((id) => {
+                if (id === SELF_UPDATE_HELPER_NAME) {
+                    return { inspect: helperInspect, remove: helperRemove };
+                }
+                if (id === FULL_ID) {
+                    return { inspect: selfInspect };
+                }
+                return {
+                    inspect: jest.fn(() =>
+                        Promise.reject(new Error(`No such container: ${id}`)),
+                    ),
+                };
+            }),
+            getImage: jest.fn(() => ({ remove: imageRemove })),
+        };
+
+        return {
+            dockerApi,
+            helperInspect,
+            helperRemove,
+            imageRemove,
+            selfInspect,
+        };
+    };
+
+    test('should return false when helper container does not exist', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks();
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(false);
+        expect(helperRemove).not.toHaveBeenCalled();
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should remove exited helper with code 0 and skip image prune when prune is false', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                    Config: { Labels: { 'wud.watch': 'false' } },
+                },
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: false,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(helperRemove).toHaveBeenCalledWith({ force: true, v: true });
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should remove exited helper with code 0 and prune old image when prune is true', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                    Config: { Labels: { 'wud.watch': 'false' } },
+                },
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(helperRemove).toHaveBeenCalledWith({ force: true, v: true });
+        expect(dockerApi.getImage).toHaveBeenCalledWith('sha256:old-wud-image');
+        expect(imageRemove).toHaveBeenCalledTimes(1);
+    });
+
+    test('should prune old image when helper carries wud.selfupdate.prune=true label', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                    Config: {
+                        Labels: {
+                            'wud.watch': 'false',
+                            [SELF_UPDATE_PRUNE_LABEL]: 'true',
+                        },
+                    },
+                },
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: false,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(helperRemove).toHaveBeenCalledWith({ force: true, v: true });
+        expect(dockerApi.getImage).toHaveBeenCalledWith('sha256:old-wud-image');
+        expect(imageRemove).toHaveBeenCalledTimes(1);
+    });
+
+    test('should keep helper container and logs when exit code is non-zero', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 1 },
+                    Config: {
+                        Labels: {
+                            'wud.watch': 'false',
+                            [SELF_UPDATE_PRUNE_LABEL]: 'true',
+                        },
+                    },
+                },
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(false);
+        expect(helperRemove).not.toHaveBeenCalled();
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should wait while helper is still running and clean up once it exits with code 0', async () => {
+        const { dockerApi, helperInspect, helperRemove, imageRemove } =
+            buildCleanupMocks({
+                inspectResponses: [
+                    {
+                        Image: 'sha256:old-wud-image',
+                        State: {
+                            Running: true,
+                            Status: 'running',
+                            ExitCode: 0,
+                        },
+                        Config: { Labels: { 'wud.watch': 'false' } },
+                    },
+                    {
+                        Image: 'sha256:old-wud-image',
+                        State: {
+                            Running: false,
+                            Status: 'exited',
+                            ExitCode: 0,
+                        },
+                        Config: { Labels: { 'wud.watch': 'false' } },
+                    },
+                ],
+            });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                maxWaitMs: 500,
+                pollIntervalMs: 5,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(helperInspect).toHaveBeenCalledTimes(2);
+        expect(helperRemove).toHaveBeenCalledWith({ force: true, v: true });
+        expect(imageRemove).toHaveBeenCalledTimes(1);
+    });
+
+    test('should skip cleanup without killing helper if it remains active past maxWaitMs', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: true, Status: 'running', ExitCode: 0 },
+                },
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                maxWaitMs: 15,
+                pollIntervalMs: 5,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(false);
+        expect(helperRemove).not.toHaveBeenCalled();
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should return false cleanly if helper disappears while polling', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: true, Status: 'running', ExitCode: 0 },
+                },
+                Object.assign(new Error('No such container'), {
+                    statusCode: 404,
+                }),
+            ],
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                maxWaitMs: 500,
+                pollIntervalMs: 5,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(false);
+        expect(helperRemove).not.toHaveBeenCalled();
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should skip pruning image if it is still used by the running WUD container', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:same-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                },
+            ],
+            selfImageId: 'sha256:same-wud-image',
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(helperRemove).toHaveBeenCalledWith({ force: true, v: true });
+        expect(imageRemove).not.toHaveBeenCalled();
+    });
+
+    test('should handle image prune 404 and 409 errors gracefully', async () => {
+        const notFound = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                },
+            ],
+            removeImageError: Object.assign(new Error('No such image'), {
+                statusCode: 404,
+            }),
+        });
+        await expect(
+            cleanupSelfUpdateHelper(notFound.dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(notFound.imageRemove).toHaveBeenCalledTimes(1);
+
+        const conflict = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                },
+            ],
+            removeImageError: Object.assign(new Error('image in use'), {
+                statusCode: 409,
+            }),
+        });
+        await expect(
+            cleanupSelfUpdateHelper(conflict.dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(true);
+        expect(conflict.imageRemove).toHaveBeenCalledTimes(1);
+    });
+
+    test('should return false and skip image prune when removing helper fails', async () => {
+        const { dockerApi, helperRemove, imageRemove } = buildCleanupMocks({
+            inspectResponses: [
+                {
+                    Image: 'sha256:old-wud-image',
+                    State: { Running: false, Status: 'exited', ExitCode: 0 },
+                },
+            ],
+            removeContainerError: new Error('permission denied'),
+        });
+
+        await expect(
+            cleanupSelfUpdateHelper(dockerApi, log, {
+                prune: true,
+                selfContainerId: FULL_ID,
+            }),
+        ).resolves.toBe(false);
+        expect(helperRemove).toHaveBeenCalledTimes(1);
+        expect(imageRemove).not.toHaveBeenCalled();
     });
 });

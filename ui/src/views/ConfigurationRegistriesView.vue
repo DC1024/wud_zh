@@ -160,6 +160,7 @@ import IconRenderer from "@/components/IconRenderer.vue";
 import HubMirrorsEditor from "@/components/HubMirrorsEditor.vue";
 import { getAllRegistries, getRegistryIcon, getRegistryProviderIcon } from "@/services/registry";
 import { getUser } from "@/services/auth";
+import { useItemsPerPage } from "@/composables/useItemsPerPage";
 import { defineComponent } from "vue";
 
 export default defineComponent({
@@ -170,40 +171,21 @@ export default defineComponent({
     HubMirrorsEditor,
   },
 
-  data() {
-    let itemsPerPage = 10;
-    try {
-      const saved = localStorage.getItem("itemsPerPage") || localStorage.itemsPerPage;
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!isNaN(parsed)) {
-          itemsPerPage = parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
+  setup() {
+    const { itemsPerPage } = useItemsPerPage();
+    return { itemsPerPage };
+  },
 
+  data() {
     return {
       registries: [] as any[],
       search: "",
       drawerOpen: false,
       selectedRegistry: null as any,
       isLoading: false,
-      itemsPerPage,
       mirrorEditorOpen: false,
       currentUser: null as any,
     };
-  },
-
-  watch: {
-    itemsPerPage(val: number) {
-      try {
-        localStorage.setItem("itemsPerPage", String(val));
-      } catch {
-        // ignore
-      }
-    },
   },
 
   async mounted() {

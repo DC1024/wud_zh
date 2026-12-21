@@ -2,6 +2,8 @@ import * as container from './container';
 import * as event from '../event';
 import { initDatabase, closeDatabase, getSqlite } from './db';
 import { migrations } from './db/migrations';
+import Registry from '../registries/Registry';
+import { resolveCandidateConfig } from '../watchers/imageConfig';
 
 jest.mock('../event');
 
@@ -87,6 +89,88 @@ describe('Container Store (SQLite)', () => {
         expect(history.length).toBe(2);
         expect(history[0].tag).toBe('1.2.0');
         expect(history[1].tag).toBe('1.1.0');
+    });
+
+    test('clear selected versions on an unchanged digest when the selector changes or is removed', () => {
+        const original = {
+            ...sampleContainer,
+            labels: { 'wud.version.source': 'env:VERSION' },
+            image: {
+                ...sampleContainer.image,
+                version: '1.0.0',
+                digest: { watch: true, value: 'old' },
+            },
+            result: { tag: '1.0.0', digest: 'new', version: '1.1.0' },
+        };
+        container.insertContainer(original);
+        expect(container.getContainer(original.id).updateKind.semverDiff).toBe(
+            'minor',
+        );
+        for (const labels of [
+            { 'wud.version.source': 'label:missing' },
+            undefined,
+        ]) {
+            container.updateContainer({
+                ...original,
+                labels,
+                image: { ...original.image, version: undefined },
+                result: { ...original.result, version: undefined },
+            });
+            const stored = container.getContainer(original.id);
+            expect(stored.image.version).toBeUndefined();
+            expect(stored.result.version).toBeUndefined();
+            expect(stored.labels).toEqual(labels);
+            expect(stored.updateAvailable).toBe(true);
+            expect(stored.updateKind.semverDiff).toBeUndefined();
+            expect(container.getContainerHistory(original.id)).toHaveLength(1);
+        }
+    });
+
+    test('retry an unchanged digest after a source change and a failed config lookup', async () => {
+        const digest = 'sha256:' + 'a'.repeat(64);
+        const old = container.insertContainer({
+            ...sampleContainer,
+            labels: { 'wud.version.source': 'env:OLD' },
+            result: {
+                tag: '1.1.0',
+                digest,
+                version: '1.1.0',
+                created: '2026-01-01T00:00:00.000Z',
+            },
+        });
+        const provider = new Registry();
+        const lookup = jest
+            .spyOn(provider, 'getImageConfig')
+            .mockRejectedValueOnce(new Error('timeout'))
+            .mockResolvedValueOnce({ version: '2.0.0' });
+        const check = async () => {
+            const current = container.getContainer(old.id);
+            current.labels = { 'wud.version.source': 'label:build' };
+            current.result = { tag: '1.1.0', digest };
+            await resolveCandidateConfig({
+                registryProvider: provider,
+                container: current,
+                candidateTag: current.result.tag,
+                candidateRemoteDigest: {
+                    digest,
+                    versionTarget: {
+                        config: {
+                            mediaType:
+                                'application/vnd.oci.image.config.v1+json',
+                            digest,
+                        },
+                    },
+                },
+                result: current.result,
+            });
+            container.updateContainer(current);
+            return container.getContainer(old.id);
+        };
+        const missed = await check();
+        expect(missed.result.version).toBeUndefined();
+        expect(missed.result.created).toEqual(old.result.created);
+        expect((await check()).result.version).toBe('2.0.0');
+        expect(lookup).toHaveBeenCalledTimes(2);
     });
 
     test('updateContainer should clear persisted tag filters', () => {
@@ -1246,6 +1330,137 @@ describe('Container Store (SQLite)', () => {
             const shapedPreloaded =
                 container.completeContainerShapeForApi(preloaded);
             expect(shapedPreloaded.result?.preloaded).toBe(true);
+        });
+    });
+
+    describe('legacy invalid URL recovery on SQLite read-back', () => {
+        test('drops invalid link and metadata URLs on SQLite read-back without failing', () => {
+            container.insertContainer(sampleContainer);
+            const sqlite = getSqlite();
+            sqlite
+                .prepare(
+                    `UPDATE containers
+                     SET link = ?,
+                         link_template = ?,
+                         labels = ?
+                     WHERE id = ?`,
+                )
+                .run(
+                    'javascript:alert(1)',
+                    'javascript:alert(1)',
+                    JSON.stringify({
+                        'wud.link.doc':
+                            'data:text/html,<script>alert(1)</script>',
+                        'wud.link.changelog': 'vbscript:msgbox(1)',
+                        'wud.link.upstream': 'file:///etc/passwd',
+                    }),
+                    sampleContainer.id,
+                );
+
+            const recovered = container.getContainer(sampleContainer.id);
+            expect(recovered).toBeDefined();
+            expect(recovered?.link).toBeUndefined();
+            expect(recovered?.documentationUrl).toBeUndefined();
+            expect(recovered?.changelogUrl).toBeUndefined();
+            expect(recovered?.upstreamUrl).toBeUndefined();
+        });
+
+        test('strips link and linkTemplate in catch recovery when validation throws on legacy DB row', () => {
+            container.insertContainer(sampleContainer);
+            const sqlite = getSqlite();
+            sqlite
+                .prepare(
+                    `UPDATE containers
+                     SET link = ?,
+                         link_template = ?
+                     WHERE id = ?`,
+                )
+                .run('javascript:alert(1)', '', sampleContainer.id);
+
+            const recovered = container.getContainer(sampleContainer.id);
+            expect(recovered).toBeDefined();
+            expect(recovered?.link).toBeUndefined();
+            expect(recovered?.linkTemplate).toBeUndefined();
+        });
+    });
+
+    describe('Per-SemVer-kind cool-down delays persistence (#1667)', () => {
+        test('migration 0011_container_delay_semver is applied and adds delay_patch/minor/major columns', () => {
+            const sqlite = getSqlite();
+            const applied = sqlite
+                .prepare('SELECT id, name FROM __wud_migrations WHERE id = 11')
+                .get();
+            expect(applied).toEqual({
+                id: 11,
+                name: '0011_container_delay_semver',
+            });
+
+            const columns = sqlite
+                .prepare('PRAGMA table_info(containers)')
+                .all() as { name: string }[];
+            const columnNames = columns.map((c) => c.name);
+            expect(columnNames).toEqual(
+                expect.arrayContaining([
+                    'delay_patch',
+                    'delay_minor',
+                    'delay_major',
+                ]),
+            );
+        });
+
+        test('insertContainer, getContainer, updateContainer, and clearing round-trip delayPatch/delayMinor/delayMajor', () => {
+            const withDelays = {
+                ...sampleContainer,
+                id: 'container-semver-delays',
+                delay: '1d',
+                delayPatch: '0s',
+                delayMinor: '3d',
+                delayMajor: '7d',
+            };
+            container.insertContainer(withDelays);
+
+            const fetched = container.getContainer('container-semver-delays');
+            expect(fetched?.delay).toBe('1d');
+            expect(fetched?.delayPatch).toBe('0s');
+            expect(fetched?.delayMinor).toBe('3d');
+            expect(fetched?.delayMajor).toBe('7d');
+
+            // Update values
+            container.updateContainer({
+                ...withDelays,
+                delayPatch: '6h',
+                delayMinor: '2d',
+                delayMajor: '14d',
+            });
+            const updated = container.getContainer('container-semver-delays');
+            expect(updated?.delayPatch).toBe('6h');
+            expect(updated?.delayMinor).toBe('2d');
+            expect(updated?.delayMajor).toBe('14d');
+
+            // Clear values (undefined -> NULL in SQLite)
+            container.updateContainer({
+                ...sampleContainer,
+                id: 'container-semver-delays',
+                delay: '1d',
+            });
+            const cleared = container.getContainer('container-semver-delays');
+            expect(cleared?.delayPatch).toBeUndefined();
+            expect(cleared?.delayMinor).toBeUndefined();
+            expect(cleared?.delayMajor).toBeUndefined();
+        });
+
+        test('completeContainerShapeForApi preserves delayPatch, delayMinor, delayMajor', () => {
+            const validated = container.completeContainerShapeForApi({
+                ...sampleContainer,
+                delay: '1d',
+                delayPatch: '0s',
+                delayMinor: '2d',
+                delayMajor: '7d',
+            } as any);
+            expect(validated.delay).toBe('1d');
+            expect(validated.delayPatch).toBe('0s');
+            expect(validated.delayMinor).toBe('2d');
+            expect(validated.delayMajor).toBe('7d');
         });
     });
 });

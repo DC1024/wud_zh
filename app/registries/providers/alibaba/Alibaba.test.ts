@@ -58,7 +58,14 @@ testRegistryProvider(Alibaba, validConfig, {
         'my-ns.aliyuncs.com',
     ],
     // `evilaliyuncs.com` must not be swallowed by the `.*` prefix.
-    nonMatchingUrls: ['docker.io', 'ghcr.io', 'aliyun.com', 'evilaliyuncs.com'],
+    nonMatchingUrls: [
+        'docker.io',
+        'ghcr.io',
+        'aliyun.com',
+        'evilaliyuncs.com',
+        'evil-aliyuncs.com',
+        'aliyuncsXcom',
+    ],
     sampleImage: {
         input: {
             name: 'my-ns/my-app',

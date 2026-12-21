@@ -4,6 +4,7 @@ import nocache from 'nocache';
 import * as storeContainer from '../store/container';
 import * as storeWatchPreference from '../store/watchPreference';
 import * as registry from '../registry';
+import * as event from '../event';
 import { getServerConfiguration } from '../configuration';
 import { mapComponentsToList } from './component';
 import { getAssociatedTriggerIds } from '../triggers/associatedTriggers';
@@ -366,6 +367,9 @@ export async function watchContainer(req, res) {
                     // Run watchContainer from the Provider
                     const containerReport =
                         await watcher.watchContainer(containerFound);
+                    if (containerReport) {
+                        event.emitContainerReports([containerReport]);
+                    }
                     res.status(200).json(containerReport.container);
                 }
             } catch (e) {

@@ -34,6 +34,9 @@ import {
     KEY_STACK,
     KEY_WATCH_DELAY,
     KEY_TAG_DELAY,
+    KEY_WATCH_DELAY_PATCH,
+    KEY_WATCH_DELAY_MINOR,
+    KEY_WATCH_DELAY_MAJOR,
     KEY_WATCH_DELAY_FROM,
     getLabelValue,
 } from './label';
@@ -58,8 +61,13 @@ import {
 } from '../../../registries/Registry';
 import { isOneshot } from '../../../runtime/mode';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
-import Watcher from '../../Watcher';
+import Watcher, { createDelayConfigurationSchema } from '../../Watcher';
 import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveLocalManifestDigest } from '../../localManifestDigest';
+import {
+    wudVersionSource,
+    workloadVersion,
+} from '../../../model/versionSource';
 import { ComponentConfiguration } from '../../../registry/Component';
 
 export interface SwarmWatcherConfiguration extends ComponentConfiguration {
@@ -75,6 +83,11 @@ export interface SwarmWatcherConfiguration extends ComponentConfiguration {
     watchdigestdefault?: boolean;
     watchatstart: boolean;
     stacks: string[];
+    delay?: string;
+    delaypatch?: string;
+    delayminor?: string;
+    delaymajor?: string;
+    delayfrom?: string;
 }
 
 const START_WATCHER_DELAY_MS = 1000;
@@ -198,6 +211,7 @@ export class Swarm extends Watcher {
                             ),
                     ])
                     .default([]),
+                ...createDelayConfigurationSchema(this.joi),
             })
             .unknown(true);
     }
@@ -388,6 +402,8 @@ export class Swarm extends Watcher {
             );
 
             const includeTags = getLabelValue(mergedLabels, KEY_TAG_INCLUDE);
+            const source = getLabelValue(mergedLabels, wudVersionSource);
+            if (source !== undefined) mergedLabels[wudVersionSource] = source;
             const excludeTags = getLabelValue(mergedLabels, KEY_TAG_EXCLUDE);
             const transformTags = getLabelValue(
                 mergedLabels,
@@ -411,12 +427,31 @@ export class Swarm extends Watcher {
                 mergedLabels,
                 KEY_TRIGGER_EXCLUDE,
             );
-            const delay =
-                getLabelValue(mergedLabels, KEY_WATCH_DELAY) ||
-                getLabelValue(mergedLabels, KEY_TAG_DELAY);
-            const delayFrom = this.resolveDelayFrom(
-                getLabelValue(mergedLabels, KEY_WATCH_DELAY_FROM),
-            );
+            const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
+                this.resolveContainerDelays(
+                    {
+                        delay:
+                            getLabelValue(mergedLabels, KEY_WATCH_DELAY) ||
+                            getLabelValue(mergedLabels, KEY_TAG_DELAY),
+                        delayPatch: getLabelValue(
+                            mergedLabels,
+                            KEY_WATCH_DELAY_PATCH,
+                        ),
+                        delayMinor: getLabelValue(
+                            mergedLabels,
+                            KEY_WATCH_DELAY_MINOR,
+                        ),
+                        delayMajor: getLabelValue(
+                            mergedLabels,
+                            KEY_WATCH_DELAY_MAJOR,
+                        ),
+                        delayFrom: getLabelValue(
+                            mergedLabels,
+                            KEY_WATCH_DELAY_FROM,
+                        ),
+                    },
+                    this.configuration,
+                );
 
             const parsedTag = parseSemver(
                 transformTag(transformTags, tagName, serviceName),
@@ -455,7 +490,14 @@ export class Swarm extends Watcher {
                 : storeContainer.getContainer(containerId);
             const imageChanged =
                 containerInStore !== undefined &&
-                isServiceImageChanged(containerInStore, fullImageSpec, tagName);
+                (isServiceImageChanged(
+                    containerInStore,
+                    fullImageSpec,
+                    tagName,
+                ) ||
+                    containerInStore.labels?.[wudVersionSource] !== source ||
+                    (source !== undefined &&
+                        containerInStore.image.architecture !== architecture));
             if (
                 imageChanged &&
                 this.log &&
@@ -546,6 +588,18 @@ export class Swarm extends Watcher {
                         containerInStore.delay = delay;
                         isUpdated = true;
                     }
+                    if (containerInStore.delayPatch !== delayPatch) {
+                        containerInStore.delayPatch = delayPatch;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMinor !== delayMinor) {
+                        containerInStore.delayMinor = delayMinor;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayMajor !== delayMajor) {
+                        containerInStore.delayMajor = delayMajor;
+                        isUpdated = true;
+                    }
                     if (containerInStore.delayFrom !== delayFrom) {
                         containerInStore.delayFrom = delayFrom;
                         isUpdated = true;
@@ -562,18 +616,9 @@ export class Swarm extends Watcher {
                         containerInStore.image.tag.semver = isSemver;
                         isUpdated = true;
                     }
-                    const ociVersion =
-                        typeof mergedLabels?.[
-                            'org.opencontainers.image.version'
-                        ] === 'string' &&
-                        mergedLabels[
-                            'org.opencontainers.image.version'
-                        ].trim() !== ''
-                            ? mergedLabels[
-                                  'org.opencontainers.image.version'
-                              ].trim()
-                            : undefined;
+                    const ociVersion = workloadVersion(source, mergedLabels);
                     if (
+                        source === undefined &&
                         containerInStore.image &&
                         containerInStore.image.version !== ociVersion
                     ) {
@@ -645,6 +690,9 @@ export class Swarm extends Watcher {
                 triggerInclude,
                 triggerExclude,
                 delay,
+                delayPatch,
+                delayMinor,
+                delayMajor,
                 delayFrom,
                 image: {
                     id: fullImageSpec,
@@ -664,23 +712,19 @@ export class Swarm extends Watcher {
                     },
                     architecture,
                     os: 'linux',
-                    version:
-                        typeof mergedLabels?.[
-                            'org.opencontainers.image.version'
-                        ] === 'string' &&
-                        mergedLabels[
-                            'org.opencontainers.image.version'
-                        ].trim() !== ''
-                            ? mergedLabels[
-                                  'org.opencontainers.image.version'
-                              ].trim()
-                            : undefined,
+                    version: workloadVersion(source, mergedLabels),
                 },
                 labels: mergedLabels,
                 stack: stack || undefined,
                 snoozedVersion: containerInStore?.snoozedVersion,
                 snoozedUntil: containerInStore?.snoozedUntil,
-                result: containerInStore?.result ?? { tag: tagName },
+                result:
+                    imageChanged &&
+                    (source !== undefined ||
+                        containerInStore.labels?.[wudVersionSource] !==
+                            undefined)
+                        ? { tag: tagName }
+                        : (containerInStore?.result ?? { tag: tagName }),
                 updateAvailable: false,
                 updateKind: { kind: 'unknown' },
             };
@@ -771,12 +815,17 @@ export class Swarm extends Watcher {
             logContainer,
         );
 
+        const selectVersion =
+            container.labels?.[wudVersionSource] !== undefined
+                ? 'single-platform'
+                : false;
         const { tag: candidateTag, remoteDigest: candidateRemoteDigest } =
             await resolveCandidateTag(
                 registryProvider,
                 container.image,
                 tagsCandidates,
                 logContainer,
+                selectVersion,
             );
 
         // Keep the best candidate per semver kind (major / minor / patch)
@@ -825,6 +874,8 @@ export class Swarm extends Watcher {
                     remoteDigest =
                         await registryProvider.getImageManifestDigest(
                             imageToGetDigestFrom,
+                            undefined,
+                            selectVersion,
                         );
                 } catch (e: any) {
                     if (isNonContainerArtifactError(e)) {
@@ -837,35 +888,28 @@ export class Swarm extends Watcher {
                 }
             }
             result.digest = remoteDigest.digest;
-            result.created = remoteDigest.created;
+            result.created = remoteDigest.created ?? result.created;
             if (remoteDigest.indexDigest) {
                 result.indexDigest = remoteDigest.indexDigest;
             }
 
+            let installedDigest = remoteDigest;
             if (remoteDigest.version === 2) {
-                if (
-                    remoteDigest.indexDigest &&
-                    container.image.digest.repo === remoteDigest.indexDigest
-                ) {
-                    container.image.digest.value = remoteDigest.digest;
-                } else if (
-                    container.image.digest.repo === remoteDigest.digest
-                ) {
-                    container.image.digest.value = remoteDigest.digest;
-                } else {
-                    try {
-                        const digestV2 =
-                            await registryProvider.getImageManifestDigest(
-                                imageToGetDigestFrom,
-                                container.image.digest.repo,
-                            );
-                        container.image.digest.value =
-                            digestV2?.digest || container.image.digest.repo;
-                    } catch {
-                        container.image.digest.value =
-                            container.image.digest.repo;
-                    }
+                const localResolution = await resolveLocalManifestDigest(
+                    registryProvider,
+                    container,
+                    imageToGetDigestFrom,
+                    remoteDigest,
+                    result,
+                    candidateTag,
+                    logContainer,
+                    selectVersion,
+                );
+                if (!localResolution.resolved) {
+                    return result;
                 }
+                installedDigest =
+                    localResolution.installedDigest ?? remoteDigest;
             } else {
                 container.image.digest.value = container.image.digest.repo;
             }
@@ -875,6 +919,7 @@ export class Swarm extends Watcher {
                 container,
                 imageToGetDigestFrom,
                 remoteDigest,
+                installedDigest,
                 result,
                 logContainer,
             });

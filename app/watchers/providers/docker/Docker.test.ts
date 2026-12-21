@@ -178,6 +178,73 @@ describe('Docker Watcher', () => {
         }
     });
 
+    test.each([
+        ['env:APP_VERSION', '2.3.4'],
+        ['label:app.version', '3.4.5'],
+        ['env:RUNTIME_ONLY', undefined],
+        ['label:legacy', undefined],
+        ['env:', undefined],
+        [undefined, '7.0.0'],
+    ])(
+        'uses static image data for %p even with runtime overrides',
+        async (source, expected) => {
+            await docker.register('watcher', 'docker', 'test', {
+                watchatstart: false,
+            });
+            const id = 'sha256:' + 'a'.repeat(64);
+            const { validate } = await import('../../../model/container');
+            validate.mockImplementation((value) => value);
+            mockImage.inspect.mockResolvedValue({
+                Id: id,
+                Architecture: 'amd64',
+                Os: 'linux',
+                Config: {
+                    Labels: {
+                        'app.version': '3.4.5',
+                        'org.opencontainers.image.version': '7.0.0',
+                    },
+                    Env: ['APP_VERSION=2.3.4', 'OTHER=private'],
+                },
+                ContainerConfig: { Labels: { legacy: '6.0.0' } },
+            });
+            const running = {
+                Id: 'db',
+                Names: ['/db'],
+                Image: 'nginx:1.0.0',
+                ImageID: id,
+                State: 'running',
+                Config: {
+                    Image: 'nginx:1.0.0',
+                    Env: ['APP_VERSION=9.9.9', 'RUNTIME_ONLY=1.2.3'],
+                    Labels: {
+                        'app.version': '8.0.0',
+                        ...(source === undefined
+                            ? {}
+                            : { 'wud.version.source': source }),
+                    },
+                },
+            };
+            const result = await docker.addImageDetailsToContainer(running);
+            expect(result.image.version).toBe(expected);
+            expect(JSON.stringify(result)).not.toContain('private');
+            if (source === 'env:APP_VERSION') {
+                storeContainer.getContainer.mockReturnValue(result);
+                running.Config.Labels['wud.version.source'] =
+                    'env:RUNTIME_ONLY';
+                expect(
+                    (await docker.addImageDetailsToContainer(running)).image
+                        .version,
+                ).toBeUndefined();
+                running.ImageID = 'sha256:' + 'b'.repeat(64);
+                running.Config.Labels['wud.version.source'] = source;
+                expect(
+                    (await docker.addImageDetailsToContainer(running)).image
+                        .version,
+                ).toBeUndefined();
+            }
+        },
+    );
+
     describe('Central digest watching', () => {
         test.each([
             { 'Service-A': { watchdigest: true }, db: { watchdigest: false } },
@@ -1176,18 +1243,35 @@ describe('Docker Watcher', () => {
             expect(docker.watchCronDebounced).not.toHaveBeenCalled();
         });
 
-        test('should process start events with targeted reconcile and no full sweep', async () => {
-            docker.reconcileContainer = jest.fn();
+        test('should process start events with targeted reconcile and emit batch report when reconciled', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            const report = {
+                container: { id: 'container123', name: 'demo' },
+                changed: true,
+            };
+            docker.reconcileContainer = jest.fn().mockResolvedValue(report);
             docker.watchCronDebounced = jest.fn();
-            const event = JSON.stringify({
+            const eventPayload = JSON.stringify({
                 Action: 'start',
                 id: 'container123',
             });
-            await docker.onDockerEvent(Buffer.from(event));
+            await docker.onDockerEvent(Buffer.from(eventPayload));
             expect(docker.reconcileContainer).toHaveBeenCalledWith(
                 'container123',
             );
             expect(docker.watchCronDebounced).not.toHaveBeenCalled();
+            expect(event.emitContainerReports).toHaveBeenCalledWith([report]);
+        });
+
+        test('should not emit batch report on start event when reconcile returns undefined', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            docker.reconcileContainer = jest.fn().mockResolvedValue(undefined);
+            const eventPayload = JSON.stringify({
+                Action: 'start',
+                id: 'container123',
+            });
+            await docker.onDockerEvent(Buffer.from(eventPayload));
+            expect(event.emitContainerReports).not.toHaveBeenCalled();
         });
 
         test('should ignore create events without triggering full sweep', async () => {
@@ -6309,7 +6393,7 @@ describe('Docker Watcher', () => {
             });
 
             describe('findNewVersion error handling and fallbacks', () => {
-                test('should fallback to repo digest if remote v2 manifest lookup for local digest fails', async () => {
+                test('should report a local v2 lookup failure without comparing the repo digest', async () => {
                     const watcher = new Docker();
                     const mockRegistry = {
                         shouldWatchDigest: jest.fn().mockReturnValue(true),
@@ -6350,10 +6434,11 @@ describe('Docker Watcher', () => {
                         container,
                         logContainer,
                     );
-                    expect(result.digest).toBe('sha256:remote-new');
-                    expect(container.image.digest.value).toBe(
-                        'sha256:local-old',
+                    expect(result.digest).toBeUndefined();
+                    expect(container.error?.message).toContain(
+                        'Failed to resolve local manifest digest',
                     );
+                    expect(container.image.digest.value).toBeUndefined();
                 });
 
                 test('should fallback to local image id if local image inspect fails in legacy v1 digest check', async () => {
@@ -7857,6 +7942,103 @@ describe('Docker Watcher', () => {
                 await docker.reconcileStoreContainers();
 
                 expect(docker.reconcileContainer).toHaveBeenCalledWith('new-1');
+                expect(event.emitContainerReports).not.toHaveBeenCalled();
+            });
+
+            test('reconcileStoreContainers should emit a single grouped containerReports event for newly reconciled containers (#1657)', async () => {
+                await docker.register('watcher', 'docker', 'test', {});
+                const report1 = {
+                    container: { id: 'new-1', name: 'app-1' },
+                    changed: true,
+                };
+                const report2 = {
+                    container: { id: 'new-2', name: 'app-2' },
+                    changed: true,
+                };
+                docker.reconcileContainer = jest
+                    .fn()
+                    .mockResolvedValueOnce(report1)
+                    .mockResolvedValueOnce(report2);
+                storeContainer.getContainers.mockReturnValue([]);
+                mockDockerApi.listContainers.mockResolvedValue([
+                    { Id: 'new-1' },
+                    { Id: 'new-2' },
+                ]);
+
+                await docker.reconcileStoreContainers('reconnect');
+
+                expect(event.emitContainerReports).toHaveBeenCalledTimes(1);
+                expect(event.emitContainerReports).toHaveBeenCalledWith([
+                    report1,
+                    report2,
+                ]);
+            });
+
+            test('reconcileStoreContainers should exclude destroyed containers and aborted checkContainer reports from batch emission (#1657)', async () => {
+                await docker.register('watcher', 'docker', 'test', {});
+                const validReport = {
+                    container: { id: 'valid-1', name: 'valid-app' },
+                    changed: true,
+                };
+                const destroyedReport = {
+                    container: { id: 'destroyed-1', name: 'gone-app' },
+                    changed: true,
+                };
+                docker.recordDestroyedContainer('destroyed-1');
+                docker.checkContainer = jest
+                    .fn()
+                    .mockImplementationOnce(async () => {
+                        throw new Error('save failure');
+                    });
+                // Capture aborted report directly from checkContainer catch path
+                const abortedReport =
+                    await Docker.prototype.checkContainer.call(
+                        {
+                            ...docker,
+                            log: {
+                                child: () => ({
+                                    debug: jest.fn(),
+                                    warn: jest.fn(),
+                                }),
+                            },
+                            isContainerDestroyed: () => false,
+                            usesCentralTagFilters: () => false,
+                            tagPolicyVersions: new Map(),
+                            getLatestTagPolicyContainer: () => undefined,
+                            inspectedTagPolicies: new WeakMap(),
+                            pendingTagRenames: new Map(),
+                            hasDifferentTagPolicy: () => false,
+                            findNewVersion: jest.fn().mockResolvedValue({}),
+                            isTagPolicyStale: () => false,
+                            mapContainerToContainerReport: jest
+                                .fn()
+                                .mockImplementation(() => {
+                                    throw new Error('db error');
+                                }),
+                            abortedContainerReports:
+                                docker['abortedContainerReports'],
+                        },
+                        { id: 'aborted-1', name: 'aborted-app' },
+                    );
+
+                docker.reconcileContainer = jest
+                    .fn()
+                    .mockResolvedValueOnce(validReport)
+                    .mockResolvedValueOnce(destroyedReport)
+                    .mockResolvedValueOnce(abortedReport);
+                storeContainer.getContainers.mockReturnValue([]);
+                mockDockerApi.listContainers.mockResolvedValue([
+                    { Id: 'valid-1' },
+                    { Id: 'destroyed-1' },
+                    { Id: 'aborted-1' },
+                ]);
+
+                await docker.reconcileStoreContainers();
+
+                expect(event.emitContainerReports).toHaveBeenCalledTimes(1);
+                expect(event.emitContainerReports).toHaveBeenCalledWith([
+                    validReport,
+                ]);
             });
 
             test('reconcileStoreContainers should pass { all: true } to listContainers and preserve stopped containers when watchall is true (#1503)', async () => {
@@ -7986,6 +8168,44 @@ describe('Docker Watcher', () => {
                 expect(docker.runReconcileContainer).toHaveBeenCalledWith(
                     'rename-id',
                 );
+                expect(event.emitContainerReports).not.toHaveBeenCalled();
+            });
+
+            test('onDockerEvent rename should emit batch report when unstored rename reconciles a container (#1657)', async () => {
+                await docker.register('watcher', 'docker', 'test', {});
+                storeContainer.getContainer.mockReturnValue(undefined);
+                const report = {
+                    container: { id: 'rename-id', name: 'new-name' },
+                    changed: true,
+                };
+                docker.runReconcileContainer = jest
+                    .fn()
+                    .mockResolvedValue(report);
+                mockDockerApi.getContainer.mockReturnValue({
+                    inspect: jest.fn().mockResolvedValue({
+                        Id: 'rename-id',
+                        Name: '/new-name',
+                        State: { Status: 'running' },
+                        Config: { Labels: {} },
+                    }),
+                });
+
+                await docker.onDockerEvent(
+                    Buffer.from(
+                        JSON.stringify({
+                            Action: 'rename',
+                            Actor: {
+                                ID: 'rename-id',
+                                Attributes: { name: 'new-name' },
+                            },
+                        }),
+                    ),
+                );
+
+                expect(event.emitContainerReports).toHaveBeenCalledTimes(1);
+                expect(event.emitContainerReports).toHaveBeenCalledWith([
+                    report,
+                ]);
             });
 
             test('mapContainerToContainerReport should evaluate changed to true when transitioning out of cooldown (#1445)', () => {
@@ -9757,6 +9977,56 @@ describe('Docker Watcher', () => {
             expect(res.displayIcon).toBe('mdi:docker');
         });
 
+        test('startup and event sanitization clear stale versions before re-reading the pinned image', async () => {
+            await docker.register('watcher', 'docker', 'test', {
+                watchbydefault: true,
+                watchatstart: false,
+            });
+            const stored = {
+                id: 'db',
+                name: 'db',
+                watcher: 'test',
+                labels: { 'wud.version.source': 'env:APP_VERSION' },
+                image: { id: bakedImgSha, version: '9.0' },
+                result: { tag: 'latest', version: '8.0' },
+            };
+            const inspection = {
+                Id: stored.id,
+                Image: bakedImgSha,
+                Name: '/db',
+                State: { Status: 'running' },
+                Config: { Labels: stored.labels, Env: ['APP_VERSION=4.0'] },
+            };
+            storeContainer.getContainers.mockReturnValue([stored]);
+            storeContainer.getContainer.mockReturnValue(stored);
+            mockDockerApi.getContainer.mockReturnValue({
+                inspect: jest.fn().mockResolvedValue(inspection),
+            });
+            mockImage.inspect.mockResolvedValue({
+                Id: bakedImgSha,
+                Config: {
+                    Labels: { 'org.opencontainers.image.version': '9.0' },
+                    Env: ['APP_VERSION=2.0'],
+                },
+            });
+            await docker.sanitizeStoredContainers();
+            expect(stored.image.version).toBe('2.0');
+            expect(stored.result.version).toBeUndefined();
+
+            stored.result.version = '3.0';
+            inspection.Config.Labels = {};
+            await docker.onDockerEvent(
+                Buffer.from(
+                    JSON.stringify({
+                        Action: 'rename',
+                        Actor: { ID: stored.id, Attributes: { name: 'db' } },
+                    }),
+                ),
+            );
+            expect(stored.image.version).toBe('9.0');
+            expect(stored.result.version).toBeUndefined();
+        });
+
         test('sanitizeStoredContainers sweeps poisoned SQLite rows on watchatstart=false startup', async () => {
             await docker.register('watcher', 'docker', 'test', {
                 watchbydefault: false,
@@ -9907,6 +10177,173 @@ describe('Docker Watcher', () => {
                     changelogUrl: undefined,
                 }),
             );
+        });
+    });
+
+    describe('Per-SemVer-kind cool-down delays (#1667)', () => {
+        test('validates delaypatch/delayminor/delaymajor in Joi configuration schema', () => {
+            const schema = docker.getConfigurationSchema();
+            const valid = schema.validate({
+                delay: '1d',
+                delaypatch: '0s',
+                delayminor: '3d',
+                delaymajor: '7d',
+                delayfrom: 'detected',
+            });
+            expect(valid.error).toBeUndefined();
+            expect(valid.value.delaypatch).toBe('0s');
+            expect(valid.value.delayminor).toBe('3d');
+            expect(valid.value.delaymajor).toBe('7d');
+
+            const invalidPatch = schema.validate({ delaypatch: 'not-a-delay' });
+            expect(invalidPatch.error).toBeDefined();
+            const invalidMinor = schema.validate({ delayminor: 'abc' });
+            expect(invalidMinor.error).toBeDefined();
+            const invalidMajor = schema.validate({ delaymajor: '-5d' });
+            expect(invalidMajor.error).toBeDefined();
+        });
+
+        test('resolves container delay precedence matrix and ignores invalid labels with warning', () => {
+            const warnSpy = jest.spyOn(docker.log, 'warn');
+            const watcherConfig = {
+                delay: '1d',
+                delaypatch: '6h',
+                delayminor: '3d',
+                delaymajor: '7d',
+                delayfrom: 'created',
+            };
+
+            // 1. Inherit all watcher defaults when no labels are set
+            expect(docker.resolveContainerDelays({}, watcherConfig)).toEqual({
+                delay: '1d',
+                delayPatch: '6h',
+                delayMinor: '3d',
+                delayMajor: '7d',
+                delayFrom: 'created',
+            });
+
+            // 2. Container watch.delay overrides watcher per-kind defaults
+            expect(
+                docker.resolveContainerDelays({ delay: '24h' }, watcherConfig),
+            ).toEqual({
+                delay: '24h',
+                delayPatch: undefined,
+                delayMinor: undefined,
+                delayMajor: undefined,
+                delayFrom: 'created',
+            });
+
+            // 3. Container specific per-kind label wins over container watch.delay
+            expect(
+                docker.resolveContainerDelays(
+                    { delay: '24h', delayMajor: '14d', delayPatch: '0s' },
+                    watcherConfig,
+                ),
+            ).toEqual({
+                delay: '24h',
+                delayPatch: '0s',
+                delayMinor: undefined,
+                delayMajor: '14d',
+                delayFrom: 'created',
+            });
+
+            // 4. Container per-kind label alone merges with other watcher per-kind defaults
+            expect(
+                docker.resolveContainerDelays(
+                    { delayPatch: '0s', delayFrom: 'detected' },
+                    watcherConfig,
+                ),
+            ).toEqual({
+                delay: '1d',
+                delayPatch: '0s',
+                delayMinor: '3d',
+                delayMajor: '7d',
+                delayFrom: 'detected',
+            });
+
+            // 5. Invalid label values are ignored with a warning
+            expect(
+                docker.resolveContainerDelays(
+                    { delay: 'bogus', delayMajor: 'invalid' },
+                    watcherConfig,
+                ),
+            ).toEqual({
+                delay: '1d',
+                delayPatch: '6h',
+                delayMinor: '3d',
+                delayMajor: '7d',
+                delayFrom: 'created',
+            });
+            expect(warnSpy).toHaveBeenCalledTimes(2);
+        });
+
+        test('extracts and updates delayPatch/delayMinor/delayMajor on addImageDetailsToContainer (creation and store-hit)', async () => {
+            await docker.register('watcher', 'docker', 'test', {
+                delay: '1d',
+                delaypatch: '6h',
+                delayminor: '3d',
+                delaymajor: '7d',
+            });
+            const containerModule = await import('../../../model/container');
+            (containerModule.validate as jest.Mock).mockImplementation(
+                (c) => c,
+            );
+            const rawContainer = {
+                Id: 'semver-delay-c1',
+                Names: ['/app'],
+                Image: 'nginx:1.2.3',
+                ImageID: 'sha256:1234',
+                State: 'running',
+                Labels: {
+                    'wud.watch': 'true',
+                    'wud.watch.delay.patch': '0s',
+                    'wud.watch.delay.major': '14d',
+                },
+            };
+            storeContainer.getContainer.mockReturnValue(undefined);
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:1234',
+                Architecture: 'amd64',
+                Os: 'linux',
+                Created: '2026-01-01T00:00:00Z',
+                RepoDigests: [],
+                Config: { Labels: {} },
+            });
+
+            const created = await docker.addImageDetailsToContainer(
+                rawContainer,
+                { sanitizedLabels: rawContainer.Labels },
+            );
+            expect(created.delay).toBe('1d');
+            expect(created.delayPatch).toBe('0s');
+            expect(created.delayMinor).toBe('3d');
+            expect(created.delayMajor).toBe('14d');
+
+            // Store-hit update: container adds wud.watch.delay=12h (overrides watcher per-kind defaults)
+            const stored = { ...created };
+            storeContainer.getContainer.mockReturnValue(stored);
+            storeContainer.updateContainer.mockClear();
+
+            const updated = await docker.addImageDetailsToContainer(
+                {
+                    ...rawContainer,
+                    Labels: {
+                        'wud.watch': 'true',
+                        'wud.watch.delay': '12h',
+                    },
+                },
+                {
+                    sanitizedLabels: {
+                        'wud.watch': 'true',
+                        'wud.watch.delay': '12h',
+                    },
+                },
+            );
+            expect(updated.delay).toBe('12h');
+            expect(updated.delayPatch).toBeUndefined();
+            expect(updated.delayMinor).toBeUndefined();
+            expect(updated.delayMajor).toBeUndefined();
+            expect(storeContainer.updateContainer).toHaveBeenCalled();
         });
     });
 });

@@ -169,6 +169,24 @@ class Hub extends Custom {
     }
 
     /**
+     * Mirror origins are operator-configured and are legitimate targets for
+     * this provider. Upstream's same-origin validation checks the image's
+     * registry URL; when failover rewrites a request to a configured mirror,
+     * these origins must be allowed explicitly.
+     */
+    protected getAdditionalRequestOrigins(_image: ContainerImage): string[] {
+        return this.getMirrors()
+            .map((mirror) => {
+                try {
+                    return new URL(mirror).origin;
+                } catch {
+                    return undefined;
+                }
+            })
+            .filter((origin): origin is string => Boolean(origin));
+    }
+
+    /**
      * Override of the registry HTTP entry point to add mirror failover.
      *
      * Each mirror is tried in order; the first success is returned. Every
@@ -373,7 +391,7 @@ class Hub extends Custom {
      * Return true if image has no registry url.
      */
     match(imageUrl: string) {
-        return !imageUrl || /^.*\.?docker.io$/.test(imageUrl);
+        return !imageUrl || /^(?:.+\.)?docker\.io$/.test(imageUrl);
     }
 
     /**

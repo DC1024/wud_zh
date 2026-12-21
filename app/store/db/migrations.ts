@@ -228,6 +228,15 @@ export const migrations: Migration[] = [
         ],
     },
     {
+        id: 11,
+        name: '0011_container_delay_semver',
+        sql: [
+            `ALTER TABLE containers ADD COLUMN delay_patch TEXT;`,
+            `ALTER TABLE containers ADD COLUMN delay_minor TEXT;`,
+            `ALTER TABLE containers ADD COLUMN delay_major TEXT;`,
+        ],
+    },
+    {
         // Fork-owned migration. Parked at 9005 (not 5..8) so it can never
         // occupy an id upstream is about to use; see FORK_MIGRATION_ID_BASE.
         id: 9005,

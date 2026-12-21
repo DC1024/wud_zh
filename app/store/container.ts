@@ -4,6 +4,7 @@ import logger from '../log';
 import * as schema from './db/schema';
 import { getDb } from './db';
 import { Container, validate as validateContainer } from '../model/container';
+import { wudVersionSource } from '../model/versionSource';
 import {
     emitContainerAdded,
     emitContainerUpdated,
@@ -59,6 +60,9 @@ function buildContainerFromRows(
         snoozedVersion: containerRow.snoozedVersion ?? undefined,
         snoozedUntil: containerRow.snoozedUntil ?? undefined,
         delay: containerRow.delay ?? undefined,
+        delayPatch: containerRow.delayPatch ?? undefined,
+        delayMinor: containerRow.delayMinor ?? undefined,
+        delayMajor: containerRow.delayMajor ?? undefined,
         delayFrom: containerRow.delayFrom ?? undefined,
         updatedAt: normalizeSqliteTimestamp(containerRow.updatedAt),
     };
@@ -140,6 +144,8 @@ function buildContainerFromRows(
         delete raw.documentationUrl;
         delete raw.changelogUrl;
         delete raw.upstreamUrl;
+        delete raw.link;
+        delete raw.linkTemplate;
         if (raw.result) {
             delete raw.result.changelogUrl;
             delete raw.result.link;
@@ -177,6 +183,9 @@ export function completeContainerShapeForApi(container: Container): Container {
         snoozedVersion: container.snoozedVersion ?? undefined,
         snoozedUntil: container.snoozedUntil ?? undefined,
         delay: container.delay ?? undefined,
+        delayPatch: container.delayPatch ?? undefined,
+        delayMinor: container.delayMinor ?? undefined,
+        delayMajor: container.delayMajor ?? undefined,
         delayFrom: container.delayFrom ?? undefined,
     };
 
@@ -291,6 +300,9 @@ export function insertContainer(container: any): Container {
             snoozedVersion: containerToSave.snoozedVersion,
             snoozedUntil: containerToSave.snoozedUntil,
             delay: containerToSave.delay,
+            delayPatch: containerToSave.delayPatch,
+            delayMinor: containerToSave.delayMinor,
+            delayMajor: containerToSave.delayMajor,
             delayFrom: containerToSave.delayFrom,
         })
         .run();
@@ -359,6 +371,11 @@ export function updateContainer(
     // Listeners keyed by name (MQTT topics) need the old one to clean up after a rename.
     const previousContainer = getContainer(containerToReturn.id);
     const clearedLabelValue = options?.refreshLabels ? null : undefined;
+    const clearedVersion =
+        containerToReturn.labels?.[wudVersionSource] !== undefined ||
+        previousContainer?.labels?.[wudVersionSource] !== undefined
+            ? null
+            : undefined;
 
     // 1. Update or upsert container record
     db.insert(schema.containers)
@@ -381,6 +398,9 @@ export function updateContainer(
             snoozedVersion: containerToReturn.snoozedVersion,
             snoozedUntil: containerToReturn.snoozedUntil,
             delay: containerToReturn.delay,
+            delayPatch: containerToReturn.delayPatch,
+            delayMinor: containerToReturn.delayMinor,
+            delayMajor: containerToReturn.delayMajor,
             delayFrom: containerToReturn.delayFrom,
             updatedAt: sql`CURRENT_TIMESTAMP`,
         })
@@ -404,7 +424,7 @@ export function updateContainer(
                     containerToReturn.triggerInclude ?? clearedLabelValue,
                 triggerExclude:
                     containerToReturn.triggerExclude ?? clearedLabelValue,
-                labels: containerToReturn.labels,
+                labels: containerToReturn.labels ?? clearedVersion,
                 snoozedVersion:
                     containerToReturn.snoozedVersion !== undefined
                         ? containerToReturn.snoozedVersion
@@ -414,6 +434,9 @@ export function updateContainer(
                         ? containerToReturn.snoozedUntil
                         : sql`snoozed_until`,
                 delay: containerToReturn.delay ?? clearedLabelValue,
+                delayPatch: containerToReturn.delayPatch ?? null,
+                delayMinor: containerToReturn.delayMinor ?? null,
+                delayMajor: containerToReturn.delayMajor ?? null,
                 delayFrom: containerToReturn.delayFrom ?? clearedLabelValue,
                 updatedAt: sql`CURRENT_TIMESTAMP`,
             },
@@ -451,13 +474,14 @@ export function updateContainer(
                     tagValue: containerToReturn.image.tag.value,
                     tagSemver: containerToReturn.image.tag.semver,
                     digestWatch: containerToReturn.image.digest.watch,
-                    digestValue: containerToReturn.image.digest.value,
-                    digestRepo: containerToReturn.image.digest.repo,
+                    digestValue: containerToReturn.image.digest.value ?? null,
+                    digestRepo:
+                        containerToReturn.image.digest.repo ?? clearedVersion,
                     architecture: containerToReturn.image.architecture,
                     os: containerToReturn.image.os,
-                    variant: containerToReturn.image.variant,
+                    variant: containerToReturn.image.variant ?? clearedVersion,
                     created: containerToReturn.image.created,
-                    version: containerToReturn.image.version,
+                    version: containerToReturn.image.version ?? clearedVersion,
                     // null (not undefined) so a removed declaration is cleared
                     upstream: containerToReturn.image.upstream ?? null,
                 },
@@ -535,14 +559,17 @@ export function updateContainer(
                     checkedAt: sql`CURRENT_TIMESTAMP`,
                     detectedAt: containerToReturn.result?.detectedAt,
                     created: containerToReturn.result?.created,
-                    version: containerToReturn.result?.version,
+                    version:
+                        containerToReturn.result?.version ?? clearedVersion,
                     candidates: containerToReturn.result?.candidates ?? null,
                     preloaded: preloadedToPersist,
                     updateAvailable: containerToReturn.updateAvailable,
                     updateKind: containerToReturn.updateKind?.kind,
                     localValue: containerToReturn.updateKind?.localValue,
                     remoteValue: containerToReturn.updateKind?.remoteValue,
-                    semverDiff: containerToReturn.updateKind?.semverDiff,
+                    semverDiff:
+                        containerToReturn.updateKind?.semverDiff ??
+                        clearedVersion,
                 })
                 .where(eq(schema.containerResultsHistory.id, latestHistory.id))
                 .run();

@@ -375,6 +375,7 @@
 import ConfigurationDrawerContent from "@/components/ConfigurationDrawerContent.vue";
 import { getAllWatchers, getWatcherIcon } from "@/services/watcher";
 import { getAllContainers } from "@/services/container";
+import { useItemsPerPage } from "@/composables/useItemsPerPage";
 import { defineComponent } from "vue";
 
 function placeholders(s: string, vars: Record<string, string>): string {
@@ -391,20 +392,12 @@ export default defineComponent({
     ConfigurationDrawerContent,
   },
 
-  data() {
-    let itemsPerPage = 10;
-    try {
-      const saved = localStorage.getItem("itemsPerPage") || localStorage.itemsPerPage;
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!isNaN(parsed)) {
-          itemsPerPage = parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
+  setup() {
+    const { itemsPerPage } = useItemsPerPage();
+    return { itemsPerPage };
+  },
 
+  data() {
     return {
       watchers: [] as any[],
       containers: [] as any[],
@@ -412,7 +405,6 @@ export default defineComponent({
       drawerOpen: false,
       selectedWatcher: null as any,
       isLoading: false,
-      itemsPerPage,
       // wizard
       wizardOpen: false,
       wizardStep: 0,
@@ -432,16 +424,6 @@ export default defineComponent({
       removeDialog: false,
       removeTarget: null as any,
     };
-  },
-
-  watch: {
-    itemsPerPage(val: number) {
-      try {
-        localStorage.setItem("itemsPerPage", String(val));
-      } catch {
-        // ignore
-      }
-    },
   },
 
   computed: {

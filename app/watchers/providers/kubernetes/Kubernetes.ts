@@ -35,6 +35,12 @@ import {
     KEY_TRIGGER_INCLUDE,
     KEY_TRIGGER_EXCLUDE,
     KEY_STACK,
+    KEY_WATCH_DELAY,
+    KEY_TAG_DELAY,
+    KEY_WATCH_DELAY_PATCH,
+    KEY_WATCH_DELAY_MINOR,
+    KEY_WATCH_DELAY_MAJOR,
+    KEY_WATCH_DELAY_FROM,
 } from './annotation';
 import * as storeContainer from '../../../store/container';
 import {
@@ -56,8 +62,13 @@ import {
 } from '../../../registries/Registry';
 import { isOneshot } from '../../../runtime/mode';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
-import Watcher from '../../Watcher';
+import Watcher, { createDelayConfigurationSchema } from '../../Watcher';
 import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveLocalManifestDigest } from '../../localManifestDigest';
+import {
+    wudVersionSource,
+    workloadVersion,
+} from '../../../model/versionSource';
 import { ComponentConfiguration } from '../../../registry/Component';
 
 // ─── Types & constants ────────────────────────────────────────────────────────
@@ -74,6 +85,11 @@ export interface KubernetesWatcherConfiguration extends ComponentConfiguration {
     watchdigestdefault?: boolean;
     watchatstart: boolean;
     workloadtypes: WorkloadKind[];
+    delay?: string;
+    delaypatch?: string;
+    delayminor?: string;
+    delaymajor?: string;
+    delayfrom?: string;
 }
 
 /** Internal representation of a K8s workload before WUD mapping. */
@@ -183,6 +199,29 @@ export function isWorkloadImageChanged(
     );
 }
 
+/** The first running Pod can still reference the previous deployment. */
+function matchesRepository(
+    image: Container['image'],
+    reference: string,
+): boolean {
+    const parsed = parse(
+        reference.replace(/^docker-pullable:\/\//, '').split('@')[0],
+    );
+    if (!parsed?.path) return false;
+    const url = parsed.domain || 'registry-1.docker.io';
+    const provider = findRegistryProvider(url, getRegistries());
+    if (!provider || provider.getId() !== image.registry.name) return false;
+    const normalized = provider.normalizeImage({
+        ...image,
+        name: parsed.path,
+        registry: { name: 'unknown', url },
+    });
+    return (
+        normalized.name === image.name &&
+        normalized.registry.url === image.registry.url
+    );
+}
+
 /**
  * Get old containers (present in store but no longer discovered) to prune.
  */
@@ -281,6 +320,8 @@ export class Kubernetes extends Watcher {
                         ),
                 )
                 .default(['Deployment', 'StatefulSet', 'DaemonSet', 'CronJob']),
+
+            ...createDelayConfigurationSchema(this.joi),
         });
     }
 
@@ -721,6 +762,8 @@ export class Kubernetes extends Watcher {
             getAnnotationValue(annotations, key, containerSpec.name);
 
         const includeTags = getAnnotation(KEY_TAG_INCLUDE);
+        const source =
+            getAnnotation('version.source') ?? annotations?.[wudVersionSource];
         const excludeTags = getAnnotation(KEY_TAG_EXCLUDE);
         const transformTags = getAnnotation(KEY_TAG_TRANSFORM);
         const linkTemplate = getAnnotation(KEY_LINK_TEMPLATE);
@@ -732,6 +775,19 @@ export class Kubernetes extends Watcher {
         const triggerInclude = getAnnotation(KEY_TRIGGER_INCLUDE);
         const triggerExclude = getAnnotation(KEY_TRIGGER_EXCLUDE);
         const stack = getAnnotation(KEY_STACK) ?? workload.namespace;
+        const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
+            this.resolveContainerDelays(
+                {
+                    delay:
+                        getAnnotation(KEY_WATCH_DELAY) ||
+                        getAnnotation(KEY_TAG_DELAY),
+                    delayPatch: getAnnotation(KEY_WATCH_DELAY_PATCH),
+                    delayMinor: getAnnotation(KEY_WATCH_DELAY_MINOR),
+                    delayMajor: getAnnotation(KEY_WATCH_DELAY_MAJOR),
+                    delayFrom: getAnnotation(KEY_WATCH_DELAY_FROM),
+                },
+                this.configuration,
+            );
 
         const containerId = buildContainerId(
             workload.namespace,
@@ -747,7 +803,14 @@ export class Kubernetes extends Watcher {
             : storeContainer.getContainer(containerId);
         const imageChanged =
             containerInStore !== undefined &&
-            isWorkloadImageChanged(containerInStore, containerSpec);
+            (isWorkloadImageChanged(containerInStore, containerSpec) ||
+                containerInStore.labels?.[wudVersionSource] !== source ||
+                (source !== undefined &&
+                    (containerInStore.image.architecture !== architecture ||
+                        !matchesRepository(
+                            containerInStore.image,
+                            containerSpec.image,
+                        ))));
         if (imageChanged && this.log && typeof this.log.info === 'function') {
             this.log.info(
                 `Container ${containerId} image changed, re-evaluating container`,
@@ -819,6 +882,26 @@ export class Kubernetes extends Watcher {
                     containerInStore.image.digest.watch !== watchDigest
                 ) {
                     containerInStore.image.digest.watch = watchDigest;
+                    isUpdated = true;
+                }
+                if (containerInStore.delay !== delay) {
+                    containerInStore.delay = delay;
+                    isUpdated = true;
+                }
+                if (containerInStore.delayPatch !== delayPatch) {
+                    containerInStore.delayPatch = delayPatch;
+                    isUpdated = true;
+                }
+                if (containerInStore.delayMinor !== delayMinor) {
+                    containerInStore.delayMinor = delayMinor;
+                    isUpdated = true;
+                }
+                if (containerInStore.delayMajor !== delayMajor) {
+                    containerInStore.delayMajor = delayMajor;
+                    isUpdated = true;
+                }
+                if (containerInStore.delayFrom !== delayFrom) {
+                    containerInStore.delayFrom = delayFrom;
                     isUpdated = true;
                 }
 
@@ -898,6 +981,11 @@ export class Kubernetes extends Watcher {
             documentationUrl,
             triggerInclude,
             triggerExclude,
+            delay,
+            delayPatch,
+            delayMinor,
+            delayMajor,
+            delayFrom,
             image: {
                 id: imageId,
                 registry: {
@@ -913,23 +1001,24 @@ export class Kubernetes extends Watcher {
                 },
                 architecture,
                 os: 'linux',
-                version:
-                    typeof annotations?.['org.opencontainers.image.version'] ===
-                        'string' &&
-                    annotations['org.opencontainers.image.version'].trim() !==
-                        ''
-                        ? annotations['org.opencontainers.image.version'].trim()
-                        : typeof annotations?.['app.kubernetes.io/version'] ===
-                                'string' &&
-                            annotations['app.kubernetes.io/version'].trim() !==
-                                ''
-                          ? annotations['app.kubernetes.io/version'].trim()
-                          : undefined,
+                version: workloadVersion(
+                    source,
+                    annotations,
+                    annotations?.['app.kubernetes.io/version'],
+                ),
             },
-            labels: annotations,
+            labels:
+                source === undefined
+                    ? annotations
+                    : { ...annotations, [wudVersionSource]: source },
             snoozedVersion: containerInStore?.snoozedVersion,
             snoozedUntil: containerInStore?.snoozedUntil,
-            result: containerInStore?.result ?? { tag: tagName },
+            result:
+                imageChanged &&
+                (source !== undefined ||
+                    containerInStore.labels?.[wudVersionSource] !== undefined)
+                    ? { tag: tagName }
+                    : (containerInStore?.result ?? { tag: tagName }),
             updateAvailable: false,
             updateKind: { kind: 'unknown' },
         } as Container);
@@ -994,12 +1083,22 @@ export class Kubernetes extends Watcher {
             logContainer,
         );
 
+        const selectVersion =
+            container.labels?.[wudVersionSource] !== undefined
+                ? 'single-platform'
+                : false;
+        const currentImage =
+            !selectVersion ||
+            (container.image.id?.endsWith('@' + container.image.digest.repo) &&
+                matchesRepository(container.image, container.image.id));
+        if (!currentImage) delete container.image.version;
         const { tag: candidateTag, remoteDigest: candidateRemoteDigest } =
             await resolveCandidateTag(
                 registryProvider,
                 container.image,
                 tagsCandidates,
                 logContainer,
+                selectVersion,
             );
 
         // Keep the best candidate per semver kind (major / minor / patch)
@@ -1048,6 +1147,8 @@ export class Kubernetes extends Watcher {
                     remoteDigest =
                         await registryProvider.getImageManifestDigest(
                             imageToGetDigestFrom,
+                            undefined,
+                            selectVersion,
                         );
                 } catch (e: any) {
                     if (isNonContainerArtifactError(e)) {
@@ -1060,35 +1161,28 @@ export class Kubernetes extends Watcher {
                 }
             }
             result.digest = remoteDigest.digest;
-            result.created = remoteDigest.created;
+            result.created = remoteDigest.created ?? result.created;
             if (remoteDigest.indexDigest) {
                 result.indexDigest = remoteDigest.indexDigest;
             }
 
+            let installedDigest = remoteDigest;
             if (remoteDigest.version === 2) {
-                if (
-                    remoteDigest.indexDigest &&
-                    container.image.digest.repo === remoteDigest.indexDigest
-                ) {
-                    container.image.digest.value = remoteDigest.digest;
-                } else if (
-                    container.image.digest.repo === remoteDigest.digest
-                ) {
-                    container.image.digest.value = remoteDigest.digest;
-                } else {
-                    try {
-                        const digestV2 =
-                            await registryProvider.getImageManifestDigest(
-                                imageToGetDigestFrom,
-                                container.image.digest.repo,
-                            );
-                        container.image.digest.value =
-                            digestV2?.digest || container.image.digest.repo;
-                    } catch {
-                        container.image.digest.value =
-                            container.image.digest.repo;
-                    }
+                const localResolution = await resolveLocalManifestDigest(
+                    registryProvider,
+                    container,
+                    imageToGetDigestFrom,
+                    remoteDigest,
+                    result,
+                    candidateTag,
+                    logContainer,
+                    selectVersion,
+                );
+                if (!localResolution.resolved) {
+                    return result;
                 }
+                installedDigest =
+                    localResolution.installedDigest ?? remoteDigest;
             } else {
                 container.image.digest.value = container.image.digest.repo;
             }
@@ -1098,6 +1192,7 @@ export class Kubernetes extends Watcher {
                 container,
                 imageToGetDigestFrom,
                 remoteDigest,
+                installedDigest: currentImage ? installedDigest : undefined,
                 result,
                 logContainer,
             });
@@ -1316,12 +1411,14 @@ export class Kubernetes extends Watcher {
         } else {
             containerReport.container =
                 storeContainer.updateContainer(containerWithResult);
+            // Evaluate the stored container: the store carries state the
+            // watcher does not compute, such as the first detection time.
             const isUpdateAvailable = Boolean(
-                containerWithResult.updateAvailable,
+                containerReport.container.updateAvailable,
             );
             const transitionedOutOfCooldown = hasTransitionedOutOfCooldown(
                 containerInDb,
-                containerWithResult,
+                containerReport.container,
             );
             const resultChanged = Boolean(
                 containerInDb.resultChanged &&
