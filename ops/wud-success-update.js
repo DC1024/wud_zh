@@ -95,6 +95,15 @@ const FROM = RAW_FROM
   : `"${FROM_NAME}" <YOUR_EMAIL>`;
 // 大镜像（如 ollama 5.46GB）拉取慢，窗口放宽到 35min
 const DEADLINE_MS = 35 * 60 * 1000;
+// WUD command trigger 的 timeout 是 40min（timeout=2400000ms）。此前总耗时
+// 不受控（等锁最长 25min + 单次轮询 35min），2026-12-20 agent2api 即在
+// 40min 被 WUD 杀掉，没走到 writeMarker/notify，留下 ok:null 且无通知。
+// 现在从脚本启动起算总预算，等锁/重试/轮询全部计入，并预留收尾时间。
+const RUN_BUDGET_MS = 37 * 60 * 1000;
+const FINALIZE_RESERVE_MS = 90 * 1000;
+// POST 触发接口会等在 WUD 侧完成拉取/重建才返回（慢拉取可超 5min）；
+// 客户端最多等 2min，超时后按「已投递」转轮询，绝不重复 POST 造成并发重建。
+const POST_WAIT_MS = 2 * 60 * 1000;
 // 冷却期：同一容器的重复触发在这个窗口内一律忽略
 const COOLDOWN_MS = 30 * 60 * 1000;
 const POLL_MS = 10000;
@@ -117,9 +126,10 @@ const REFRESH_EVERY = 3; // 每 3 轮（30s）触发一次重查
 //   期间 /store/wud.sqlite 还报过 database disk image is malformed），
 //   fetch 抛一次 'fetch failed' 就被 catch 成「更新调用失败」→ 立刻发失败邮件；
 //   而 WUD 两分钟后就恢复并成功完成了更新。
-//   所以：网络层异常 / 5xx 一律重试，不要一次失败就判死。
-//   POST 只在「网络层异常」时重试（请求没送达才会抛），5xx 不重试，
-//   避免 WUD 已经收到指令、重试又触发一次重建。
+//   所以：GET 的网络层异常 / 5xx 一律重试，不要一次失败就判死。
+//   POST 不自动重试：fetch 超时/断连 != 请求未送达（WUD 侧可能已开始拉取/
+//   重建），重复 POST 会并发触发多次重建（304/404/409）。调用方按「已投递」
+//   转轮询确认。
 const API_RETRIES = 3; // 总尝试次数
 const API_RETRY_MS = 10000; // 每次重试间隔
 const UPDATE_RETRIES = 3; // 五修：整轮更新（触发+轮询）失败后的最大重试次数
@@ -130,7 +140,16 @@ async function once(path, opts) {
     'Content-Type': 'application/json',
     Authorization: 'Basic ' + Buffer.from(AUTH).toString('base64'),
   };
-  return fetch(BASE + path, { ...opts, headers });
+  const method = (opts.method || 'GET').toUpperCase();
+  const requestOpts = { ...opts, headers };
+  if (
+    method === 'POST' &&
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function'
+  ) {
+    requestOpts.signal = AbortSignal.timeout(POST_WAIT_MS);
+  }
+  return fetch(BASE + path, requestOpts);
 }
 
 async function api(path, opts = {}) {
@@ -146,6 +165,10 @@ async function api(path, opts = {}) {
       }
       lastErr = new Error('HTTP ' + r.status);
     } catch (e) {
+      if (method === 'POST') {
+        // POST 超时/断连 != 请求未送达：抛出交由调用方按「已投递」转轮询。
+        throw e;
+      }
       lastErr = e;
     }
     if (i < API_RETRIES) {
@@ -224,13 +247,26 @@ function readLock() {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM = 进程存在但无权限；ESRCH = 进程已不存在
+    return Boolean(e && e.code === 'EPERM');
+  }
+}
+
 function lockIsStale(info) {
   if (!info || !info.ts) return true;
+  // 持有者进程已退出（如被 WUD 40min 超时杀掉）时立即视为陈旧，
+  // 避免下个脚本白等 40min；没有 pid 字段的旧锁退化为仅按时间判断。
+  if (info.pid && !isProcessAlive(info.pid)) return true;
   return Date.now() - info.ts > LOCK_STALE_MS;
 }
 
-async function acquireLock(name) {
-  const deadline = Date.now() + LOCK_WAIT_MS;
+async function acquireLock(name, deadline = Date.now() + LOCK_WAIT_MS) {
   let announced = false;
   for (;;) {
     try {
@@ -497,6 +533,11 @@ async function main() {
   const reg = (img.registry && img.registry.name) || '';
   const imageLabel = [reg, repo].filter(Boolean).join('/') + ':' + tag;
 
+  // 全流程（等锁 / 各次尝试 / 轮询 / 重试）共享总预算，必须早于 WUD 40min
+  // command timeout 自行收尾（写 marker + 通知），避免被强杀留下 ok:null。
+  const runStartedAt = Date.now();
+  const hardStopAt = runStartedAt + RUN_BUDGET_MS - FINALIZE_RESERVE_MS;
+
   // 更新前的本机镜像标识（用于判断镜像是否真被替换）
   // 注意：这两个变量在下面「按名重定位后回填」分支里会被重新赋值，
   // 因此必须是 let，绝不能是 const（否则严格模式下抛 Assignment to constant variable）。
@@ -540,6 +581,28 @@ async function main() {
   }
   writeMarker(mp, { ts: Date.now(), time: fmtTime(), ok: null });
 
+  // 最后兜底：若仍被 WUD 超时以 SIGTERM 打断，至少落一个可告警的失败标记
+  // 并释放锁，不再留下 ok:null 的「进行中」假象。
+  const onTermSignal = (sig) => {
+    try {
+      writeMarker(mp, {
+        ts: Date.now(),
+        time: fmtTime(),
+        ok: false,
+        verdict: 'failed',
+        reason:
+          '收到 ' +
+          sig +
+          ' 信号（疑似达到 WUD 命令执行超时），更新闭环被中断',
+      });
+      releaseLock();
+    } finally {
+      process.exit(1);
+    }
+  };
+  process.once('SIGTERM', () => onTermSignal('SIGTERM'));
+  process.once('SIGINT', () => onTermSignal('SIGINT'));
+
   const skip = process.env.WUD_SKIP_UPDATE === '1';
   let updated = false;
   let reason = null;
@@ -556,7 +619,7 @@ async function main() {
   // 同一轮 04:00 触发多个容器时，避免同时向同一个 registry 打拉取请求。
   if (!skip) {
     await jitter();
-    await acquireLock(name);
+    await acquireLock(name, Math.min(Date.now() + LOCK_WAIT_MS, hardStopAt));
   }
 
   // 五修（2026-10-16）→ 2026-10-19 修正根因：整轮更新（触发 + 轮询确认）失败后
@@ -582,6 +645,14 @@ async function main() {
   if (!skip) {
     let attempts = 0;
     for (let attempt = 1; attempt <= UPDATE_RETRIES && !updated; attempt++) {
+      if (hardStopAt - Date.now() < 60 * 1000) {
+        errMsg =
+          errMsg ||
+          '总运行预算（' +
+            Math.round(RUN_BUDGET_MS / 60000) +
+            ' 分钟）已用尽，未开始更新';
+        break;
+      }
       attempts = attempt;
       errMsg = null;
       verdict = null; // 每轮重试重新判定，避免上一轮的 pending 残留
@@ -610,12 +681,29 @@ async function main() {
       }
       const postId = (pre && pre.id) || id;
 
-      let r = await api(
-        '/api/containers/' + postId + '/triggers/docker/local',
-        { method: 'POST' },
-      );
+      let r = null;
+      let postUncertain = false;
+      try {
+        r = await api(
+          '/api/containers/' + postId + '/triggers/docker/local',
+          { method: 'POST' },
+        );
+      } catch (e) {
+        // fetch 超时/断连时 WUD 可能已经收到请求并在更新（实测慢拉取时
+        // 接口长时间不返回）。按「已投递」处理，转入轮询确认，不重复 POST。
+        postUncertain = true;
+        console.log(
+          '[api] POST /api/containers/' +
+            postId +
+            '/triggers/docker/local 未在 ' +
+            POST_WAIT_MS / 1000 +
+            's 内返回（' +
+            e.message +
+            '），按已投递处理，转入轮询确认',
+        );
+      }
       let triggerErr = null;
-      if (!r.ok) {
+      if (!postUncertain && !r.ok) {
         const rawBody = await r.text().catch(() => '');
         triggerErr = parseTriggerError(r.status, rawBody, postId);
         if (!triggerErr.downgradeBlocked && id && id !== postId) {
@@ -624,13 +712,25 @@ async function main() {
               r.status +
               '），回退用触发时的 id 再试',
           );
-          r = await api('/api/containers/' + id + '/triggers/docker/local', {
-            method: 'POST',
-          });
-          if (!r.ok) {
-            const rawBody2 = await r.text().catch(() => '');
-            triggerErr = parseTriggerError(r.status, rawBody2, id);
-          } else {
+          try {
+            r = await api('/api/containers/' + id + '/triggers/docker/local', {
+              method: 'POST',
+            });
+            if (!r.ok) {
+              const rawBody2 = await r.text().catch(() => '');
+              triggerErr = parseTriggerError(r.status, rawBody2, id);
+            } else {
+              triggerErr = null;
+            }
+          } catch (e) {
+            postUncertain = true;
+            console.log(
+              '[api] POST（回退 id）未在 ' +
+                POST_WAIT_MS / 1000 +
+                's 内返回（' +
+                e.message +
+                '），按已投递处理，转入轮询确认',
+            );
             triggerErr = null;
           }
         }
@@ -645,7 +745,7 @@ async function main() {
       }
 
       if (verdict !== 'downgrade_blocked') {
-      const deadline = Date.now() + DEADLINE_MS;
+      const deadline = Math.min(Date.now() + DEADLINE_MS, hardStopAt);
       let miss = 0;
       let rounds = 0; // 已看到容器行（非 miss）的轮询轮数
       while (Date.now() < deadline) {
@@ -809,6 +909,10 @@ async function main() {
         break;
       }
       if (attempt < UPDATE_RETRIES) {
+        if (hardStopAt - Date.now() < UPDATE_RETRY_MS + 120 * 1000) {
+          console.log('[retry] 总运行预算不足，不再自动重试');
+          break;
+        }
         console.log(
           '[retry] 第 ' +
             attempt +
@@ -913,4 +1017,6 @@ module.exports = {
   decideVerdict,
   parseTriggerError,
   formatFailureReason,
+  lockIsStale,
+  isProcessAlive,
 };

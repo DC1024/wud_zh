@@ -11,6 +11,8 @@ const {
     decideVerdict,
     parseTriggerError,
     formatFailureReason,
+    lockIsStale,
+    isProcessAlive,
 } = require('./wud-success-update.js');
 
 test('compareCreated: 时间前进判定为升级', () => {
@@ -317,4 +319,40 @@ test('formatFailureReason: pending 单轮不拼重试后缀，多轮才拼', () 
     });
     assert.match(r3, /待确认/);
     assert.match(r3, /已自动重试 3 次，均失败/);
+});
+
+test('lockIsStale: 持有者 pid 已不存在时立即判陈旧（超时被杀场景）', () => {
+    assert.strictEqual(
+        lockIsStale({ pid: 2147483646, name: 'agent2api', ts: Date.now() }),
+        true,
+    );
+});
+
+test('lockIsStale: 持有者进程仍在且未超时，不判陈旧', () => {
+    assert.strictEqual(
+        lockIsStale({ pid: process.pid, name: 'magpie', ts: Date.now() }),
+        false,
+    );
+});
+
+test('lockIsStale: 超过 LOCK_STALE_MS 判陈旧', () => {
+    assert.strictEqual(
+        lockIsStale({
+            pid: process.pid,
+            name: 'magpie',
+            ts: Date.now() - 41 * 60 * 1000,
+        }),
+        true,
+    );
+});
+
+test('lockIsStale: 缺失锁信息判陈旧', () => {
+    assert.strictEqual(lockIsStale(null), true);
+    assert.strictEqual(lockIsStale({}), true);
+});
+
+test('isProcessAlive: 当前进程存活，不存在 pid 判失活', () => {
+    assert.strictEqual(isProcessAlive(process.pid), true);
+    assert.strictEqual(isProcessAlive(2147483646), false);
+    assert.strictEqual(isProcessAlive(undefined), false);
 });
