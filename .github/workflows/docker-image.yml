@@ -33,7 +33,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: |
             app/package-lock.json
@@ -80,7 +80,7 @@ jobs:
           tags: |
             type=raw,value=latest
             type=sha,prefix=sha-,format=short
-            type=raw,value=ops-0.4.2
+            type=raw,value=ops-0.4.3
 
       - name: Resolve WUD version
         id: ver
