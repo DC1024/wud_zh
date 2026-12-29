@@ -10,6 +10,8 @@ import * as event from '../event';
 jest.mock('../store/container', () => ({
     getContainer: jest.fn(),
     getContainers: jest.fn(),
+    getContainerHistory: jest.fn(),
+    formatContainerHistoryRow: jest.fn(),
     deleteContainer: jest.fn(),
     snoozeContainer: jest.fn(),
     unsnoozeContainer: jest.fn(),
@@ -79,6 +81,7 @@ describe('API Container', () => {
             containerRouterLocal.purgeOrphanWatchPreferences,
         );
         app.get('/:id', containerRouterLocal.getContainer);
+        app.get('/:id/history', containerRouterLocal.getContainerHistory);
         app.delete('/:id', containerRouterLocal.deleteContainer);
         app.post('/:id/snooze', containerRouterLocal.snoozeContainer);
         app.delete('/:id/snooze', containerRouterLocal.unsnoozeContainer);
@@ -1401,6 +1404,153 @@ describe('API Container', () => {
                 ['dockercompose.main', true],
                 ['mqtt.home', false],
             ]);
+        });
+    });
+
+    describe('GET /:id/history', () => {
+        test('returns formatted container history with default limit 50', async () => {
+            (storeContainer.getContainer as jest.Mock).mockReturnValue({
+                id: 'container1',
+            });
+            (storeContainer.getContainerHistory as jest.Mock).mockReturnValue([
+                {
+                    id: 1,
+                    containerId: 'container1',
+                    tag: '1.2.0',
+                    digest: null,
+                    created: '2026-01-01T00:00:00.000Z',
+                    detectedAt: '2026-01-02 00:00:00',
+                    version: '1.2.0',
+                    revision: 'abcdef1',
+                    link: null,
+                    candidates: null,
+                    preloaded: null,
+                    updateAvailable: true,
+                    updateKind: 'tag',
+                    localValue: '1.1.0',
+                    remoteValue: '1.2.0',
+                    semverDiff: 'minor',
+                    errorMessage: null,
+                    checkedAt: '2026-01-02 01:00:00',
+                },
+            ]);
+            (
+                storeContainer.formatContainerHistoryRow as jest.Mock
+            ).mockImplementation((row) => ({
+                id: row.id,
+                containerId: row.containerId,
+                tag: row.tag,
+                revision: row.revision,
+                updateAvailable: Boolean(row.updateAvailable),
+            }));
+
+            const res = await request(app).get('/container1/history');
+
+            expect(res.status).toBe(200);
+            expect(storeContainer.getContainerHistory).toHaveBeenCalledWith(
+                'container1',
+                50,
+            );
+            expect(res.body).toEqual([
+                {
+                    id: 1,
+                    containerId: 'container1',
+                    tag: '1.2.0',
+                    revision: 'abcdef1',
+                    updateAvailable: true,
+                },
+            ]);
+        });
+
+        test('accepts custom limit and rejects invalid limits with 400', async () => {
+            (storeContainer.getContainer as jest.Mock).mockReturnValue({
+                id: 'container1',
+            });
+            (storeContainer.getContainerHistory as jest.Mock).mockReturnValue(
+                [],
+            );
+
+            const validRes = await request(app).get(
+                '/container1/history?limit=15',
+            );
+            expect(validRes.status).toBe(200);
+            expect(storeContainer.getContainerHistory).toHaveBeenCalledWith(
+                'container1',
+                15,
+            );
+
+            for (const bad of ['0', '201', '-5', 'abc', '1.5']) {
+                const res = await request(app).get(
+                    `/container1/history?limit=${bad}`,
+                );
+                expect(res.status).toBe(400);
+            }
+        });
+
+        test('returns 404 when container does not exist', async () => {
+            (storeContainer.getContainer as jest.Mock).mockReturnValue(
+                undefined,
+            );
+            const res = await request(app).get('/unknown/history');
+            expect(res.status).toBe(404);
+        });
+    });
+
+    describe('watchContainer non-Docker watcher lookup', () => {
+        test('resolves non-Docker watchers (e.g. kubernetes, nomad, swarm) by watcher.name', async () => {
+            const k8sContainer = { id: 'k8s-c1', watcher: 'prod-k8s' };
+            const watchContainerMock = jest.fn().mockResolvedValue({
+                container: k8sContainer,
+            });
+            (storeContainer.getContainer as jest.Mock).mockReturnValue(
+                k8sContainer,
+            );
+            (registry.getState as jest.Mock).mockReturnValue({
+                watcher: {
+                    'kubernetes.prod-k8s': {
+                        name: 'prod-k8s',
+                        getContainers: jest
+                            .fn()
+                            .mockResolvedValue([k8sContainer]),
+                        watchContainer: watchContainerMock,
+                    },
+                },
+            });
+
+            const res = await request(app).post('/k8s-c1/watch');
+
+            expect(res.status).toBe(200);
+            expect(watchContainerMock).toHaveBeenCalledWith(k8sContainer);
+        });
+    });
+
+    describe('watchContainers async delegation', () => {
+        test('deduplicates concurrent POST /watch?async=true requests via shared watchOperations', async () => {
+            let resolveWatch!: () => void;
+            const pendingWatch = new Promise<void>((resolve) => {
+                resolveWatch = resolve;
+            });
+            const watchMock = jest.fn().mockReturnValue(pendingWatch);
+            (registry.getState as jest.Mock).mockReturnValue({
+                watcher: {
+                    'docker.local': {
+                        name: 'local',
+                        watch: watchMock,
+                    },
+                },
+            });
+
+            const first = await request(app).post('/watch?async=true');
+            const second = await request(app).post('/watch?async=true');
+
+            expect(first.status).toBe(202);
+            expect(second.status).toBe(202);
+            expect(first.body.status).toBe('started');
+            expect(second.body.jobId).toBe(first.body.jobId);
+            expect(watchMock).toHaveBeenCalledTimes(1);
+
+            resolveWatch();
+            await new Promise((r) => setImmediate(r));
         });
     });
 });

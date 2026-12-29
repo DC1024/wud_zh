@@ -4,10 +4,10 @@
       <v-avatar color="primary" variant="tonal" size="56" class="mb-3 rounded-lg">
         <v-icon size="32" color="primary">mdi-shield-account-outline</v-icon>
       </v-avatar>
-      <div class="text-subtitle-1 font-weight-bold text-high-emphasis">
+      <div class="text-title-medium font-weight-bold text-high-emphasis">
         {{ $t('login.ssoTitle') }}
       </div>
-      <div class="text-body-2 text-medium-emphasis">
+      <div class="text-body-medium text-medium-emphasis">
         {{ $t('login.ssoHint', { name: displayName }) }}
       </div>
     </div>
@@ -29,7 +29,7 @@
 </template>
 
 <script lang="ts">
-import { getOidcRedirection } from "@/services/auth";
+import { getOidcRedirection, redirectTo } from "@/services/auth";
 import { defineComponent } from "vue";
 
 export default defineComponent({
@@ -61,7 +61,7 @@ export default defineComponent({
         const next = (this.$route.query.next as string) || undefined;
         const redirection = await getOidcRedirection(this.name, next);
         if (redirection && redirection.url) {
-          window.location.href = redirection.url;
+          redirectTo(redirection.url);
         } else {
           throw new Error(
             redirection?.error ||

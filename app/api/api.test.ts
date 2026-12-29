@@ -12,8 +12,12 @@ jest.mock('swagger-ui-express', () => ({
     setup: jest.fn(),
 }));
 
-jest.mock('yamljs', () => ({
-    load: jest.fn(() => ({ mockSpec: true })),
+jest.mock('fs', () => ({
+    readFileSync: jest.fn(() => 'openapi: 3.0.0'),
+}));
+
+jest.mock('yaml', () => ({
+    parse: jest.fn(() => ({ mockSpec: true })),
 }));
 
 jest.mock('./app', () => ({
@@ -61,7 +65,7 @@ jest.mock('./event', () => ({
 
 import * as api from './api';
 import swaggerUi from 'swagger-ui-express';
-import YAML from 'yamljs';
+import yaml from 'yaml';
 
 describe('API Router', () => {
     let router;
@@ -123,14 +127,34 @@ describe('API Router', () => {
         expect(eventIndex).toBeGreaterThan(authIndex);
     });
 
-    test('should serve OpenAPI spec and Swagger UI', async () => {
+    test('should serve OpenAPI spec (YAML and JSON) and Swagger UI', async () => {
         router = api.init();
-        expect(YAML.load).toHaveBeenCalled();
+        expect(yaml.parse).toHaveBeenCalled();
         expect(swaggerUi.setup).toHaveBeenCalledWith({ mockSpec: true });
         expect(router.get).toHaveBeenCalledWith(
             '/openapi.yaml',
             expect.any(Function),
         );
+        expect(router.get).toHaveBeenCalledWith(
+            '/openapi.json',
+            expect.any(Function),
+        );
+
+        const yamlCall = router.get.mock.calls.find(
+            (call) => call[0] === '/openapi.yaml',
+        );
+        const yamlRes = { sendFile: jest.fn() };
+        yamlCall[1]({}, yamlRes);
+        expect(yamlRes.sendFile).toHaveBeenCalledWith(
+            expect.stringMatching(/openapi\.yaml$/),
+        );
+
+        const jsonCall = router.get.mock.calls.find(
+            (call) => call[0] === '/openapi.json',
+        );
+        const jsonRes = { json: jest.fn() };
+        jsonCall[1]({}, jsonRes);
+        expect(jsonRes.json).toHaveBeenCalledWith({ mockSpec: true });
     });
 
     test('should close event and log streaming routers on close()', async () => {

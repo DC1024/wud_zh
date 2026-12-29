@@ -1,10 +1,17 @@
 // @ts-nocheck
-import axios from 'axios';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { SocksProxyAgent } from 'socks-proxy-agent';
+import { createHash } from 'node:crypto';
+import { ProxyAgent, Socks5ProxyAgent } from 'undici';
+import {
+    clearDispatcherCache,
+    getDispatcher,
+    httpRequest,
+} from '../http/client';
 import log from '../log';
 
-jest.mock('axios');
+jest.mock('../http/client', () => {
+    const actual = jest.requireActual('../http/client');
+    return { ...actual, httpRequest: jest.fn() };
+});
 jest.mock('../prometheus/registry', () => ({
     getSummaryTags: () => ({
         observe: () => {},
@@ -18,6 +25,7 @@ import Registry, {
     isNonContainerArtifact,
     isNonContainerArtifactError,
     resolveCandidateTag,
+    resolveUpdateCandidatesByKind,
     parseNextLink,
     resolveNextPageUrl,
     assertValidOciDigest,
@@ -181,117 +189,107 @@ test('getImageManifestDigest should return digest for application/vnd.docker.dis
 test('getImageManifestDigest should return the manifest digest (not the config digest) for a single-platform application/vnd.docker.distribution.manifest.v2+json response', async () => {
     const registryMocked = new Registry();
     registryMocked.log = log;
-    const urlsCalled: string[] = [];
-    registryMocked.callRegistry = (options) => {
-        urlsCalled.push(options.url);
-        if (
-            options.headers.Accept ===
-            'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json'
-        ) {
-            // Realistic single-platform manifest: config.mediaType is a *config*
-            // media type, never the manifest's own media type.
-            return {
-                schemaVersion: 2,
-                mediaType:
-                    'application/vnd.docker.distribution.manifest.v2+json',
-                config: {
-                    digest: 'config_digest',
-                    mediaType: 'application/vnd.docker.container.image.v1+json',
-                },
-            };
-        }
-        if (
-            options.headers.Accept ===
-            'application/vnd.docker.distribution.manifest.v2+json'
-        ) {
-            return {
-                headers: {
-                    'docker-content-digest': 'manifest_digest',
-                },
-            };
-        }
-        throw new Error('Boom!');
-    };
+    const body = Buffer.from(
+        JSON.stringify({
+            schemaVersion: 2,
+            mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+            config: {
+                digest: 'sha256:configDigest',
+                mediaType: 'application/vnd.docker.container.image.v1+json',
+            },
+            layers: [],
+        }),
+    );
+    const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
+    const callRegistry = jest.fn(({ method }) =>
+        method === 'head'
+            ? { status: 200, headers: { 'docker-content-digest': digest } }
+            : { status: 200, headers: {}, data: body },
+    );
+    registryMocked.callRegistry = callRegistry;
     await expect(
         registryMocked.getImageManifestDigest({
             name: 'image',
             architecture: 'amd64',
             os: 'linux',
-            tag: {
-                value: 'tag',
-            },
-            registry: {
-                url: 'url',
-            },
+            tag: { value: 'tag' },
+            registry: { url: 'url' },
         }),
     ).resolves.toStrictEqual({
         version: 2,
-        digest: 'manifest_digest',
-        // Already known from the manifest just fetched, so resolving the image
-        // config later costs one request instead of two.
-        configDigest: 'config_digest',
+        digest,
+        configDigest: 'sha256:configDigest',
     });
-    // The confirmation request must be made against the reference we already
-    // fetched the manifest by (the tag here), never against the config digest.
-    expect(urlsCalled).toStrictEqual([
-        'url/image/manifests/tag',
-        'url/image/manifests/tag',
-    ]);
+    expect(callRegistry).toHaveBeenCalledTimes(2);
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+            url: 'url/image/manifests/' + 'tag',
+        }),
+    );
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+            method: 'head',
+            url: 'url/image/manifests/tag',
+            headers: {
+                Accept: 'application/vnd.docker.distribution.manifest.v2+json',
+            },
+        }),
+    );
 });
 
 test('getImageManifestDigest should resolve a manifest fetched directly by its own digest to that same digest', async () => {
     const registryMocked = new Registry();
     registryMocked.log = log;
-    const urlsCalled: string[] = [];
-    registryMocked.callRegistry = (options) => {
-        urlsCalled.push(options.url);
-        if (
-            options.headers.Accept ===
-            'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json'
-        ) {
-            return {
-                schemaVersion: 2,
-                mediaType: 'application/vnd.oci.image.manifest.v1+json',
-                config: {
-                    digest: 'config_digest',
-                    mediaType: 'application/vnd.oci.image.config.v1+json',
-                },
-            };
-        }
-        if (
-            options.headers.Accept ===
-            'application/vnd.oci.image.manifest.v1+json'
-        ) {
-            return {
-                headers: {
-                    'docker-content-digest': 'sha256:platformManifestDigest',
-                },
-            };
-        }
-        throw new Error('Boom!');
-    };
-    // This mirrors what Docker.ts does when re-resolving the container's local
-    // RepoDigest: it's already a leaf manifest digest, not a manifest-list digest.
+    const body = Buffer.from(
+        JSON.stringify({
+            schemaVersion: 2,
+            mediaType: 'application/vnd.oci.image.manifest.v1+json',
+            config: {
+                digest: 'sha256:configDigest',
+                mediaType: 'application/vnd.oci.image.config.v1+json',
+            },
+            layers: [],
+        }),
+    );
+    const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
+    const callRegistry = jest.fn(({ method }) =>
+        method === 'head'
+            ? { status: 200, headers: { 'docker-content-digest': digest } }
+            : { status: 200, headers: {}, data: body },
+    );
+    registryMocked.callRegistry = callRegistry;
     await expect(
         registryMocked.getImageManifestDigest(
             {
                 name: 'image',
-                architecture: 'arm64',
+                architecture: 'amd64',
                 os: 'linux',
                 tag: { value: 'latest' },
                 registry: { url: 'url' },
             },
-            'sha256:platformManifestDigest',
+            digest,
         ),
     ).resolves.toStrictEqual({
         version: 2,
-        digest: 'sha256:platformManifestDigest',
-        configDigest: 'config_digest',
+        digest,
+        configDigest: 'sha256:configDigest',
     });
-    expect(urlsCalled).toStrictEqual([
-        'url/image/manifests/sha256:platformManifestDigest',
-        'url/image/manifests/sha256:platformManifestDigest',
-    ]);
+    expect(callRegistry).toHaveBeenCalledTimes(2);
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+            url: 'url/image/manifests/' + digest,
+        }),
+    );
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+            method: 'head',
+            url: 'url/image/manifests/' + digest,
+        }),
+    );
 });
 
 test('getImageManifestDigest should return both leaf digest and indexDigest for a multi-arch index fetched by tag (fixes #1500)', async () => {
@@ -534,72 +532,31 @@ test('getImageManifestDigest should fallback child manifest mediaType when missi
 test('getImageManifestDigest should resolve single-platform manifest when mediaType is missing in payload body but present in Content-Type header', async () => {
     const registryMocked = new Registry();
     registryMocked.log = log;
-    let headAcceptHeader: string | undefined;
-    registryMocked.callRegistry = (options) => {
-        if (options.method === 'head') {
-            headAcceptHeader = options.headers?.Accept;
-            return {
-                headers: {
-                    'docker-content-digest': 'sha256:singlePlatformDigest',
-                },
-            };
-        }
-        return {
-            headers: {
-                'content-type': 'application/vnd.oci.image.manifest.v1+json',
-            },
-            data: {
-                schemaVersion: 2,
-                // mediaType omitted in body
-                config: {
-                    digest: 'sha256:configDigest',
-                    mediaType: 'application/vnd.oci.image.config.v1+json',
-                },
-                layers: [],
-            },
-        };
-    };
-
-    await expect(
-        registryMocked.getImageManifestDigest({
-            name: 'image',
-            architecture: 'amd64',
-            os: 'linux',
-            tag: { value: 'latest' },
-            registry: { url: 'url' },
-        }),
-    ).resolves.toStrictEqual({
-        version: 2,
-        digest: 'sha256:singlePlatformDigest',
-        configDigest: 'sha256:configDigest',
-    });
-    expect(headAcceptHeader).toBe('application/vnd.oci.image.manifest.v1+json');
-});
-
-test('getImageManifestDigest should resolve single-platform manifest by structural inference when mediaType is missing in payload body and headers', async () => {
-    const registryMocked = new Registry();
-    registryMocked.log = log;
-    let headAcceptHeader: string | undefined;
-    registryMocked.callRegistry = (options) => {
-        if (options.method === 'head') {
-            headAcceptHeader = options.headers?.Accept;
-            return {
-                headers: {
-                    'docker-content-digest': 'sha256:singlePlatformDigest',
-                },
-            };
-        }
-        // Direct object payload with no headers
-        return {
+    const body = Buffer.from(
+        JSON.stringify({
             schemaVersion: 2,
+
             config: {
                 digest: 'sha256:configDigest',
                 mediaType: 'application/vnd.oci.image.config.v1+json',
             },
             layers: [],
-        };
-    };
-
+        }),
+    );
+    const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
+    const callRegistry = jest.fn(({ method }) =>
+        method === 'head'
+            ? { status: 200, headers: { 'docker-content-digest': digest } }
+            : {
+                  status: 200,
+                  headers: {
+                      'content-type':
+                          'application/vnd.oci.image.manifest.v1+json',
+                  },
+                  data: body,
+              },
+    );
+    registryMocked.callRegistry = callRegistry;
     await expect(
         registryMocked.getImageManifestDigest({
             name: 'image',
@@ -610,10 +567,75 @@ test('getImageManifestDigest should resolve single-platform manifest by structur
         }),
     ).resolves.toStrictEqual({
         version: 2,
-        digest: 'sha256:singlePlatformDigest',
+        digest,
         configDigest: 'sha256:configDigest',
     });
-    expect(headAcceptHeader).toBe('application/vnd.oci.image.manifest.v1+json');
+    expect(callRegistry).toHaveBeenCalledTimes(2);
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+            url: 'url/image/manifests/' + 'latest',
+        }),
+    );
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+            method: 'head',
+            url: 'url/image/manifests/latest',
+            headers: { Accept: 'application/vnd.oci.image.manifest.v1+json' },
+        }),
+    );
+});
+
+test('getImageManifestDigest should resolve single-platform manifest by structural inference when mediaType is missing in payload body and headers', async () => {
+    const registryMocked = new Registry();
+    registryMocked.log = log;
+    const body = Buffer.from(
+        JSON.stringify({
+            schemaVersion: 2,
+
+            config: {
+                digest: 'sha256:configDigest',
+                mediaType: 'application/vnd.oci.image.config.v1+json',
+            },
+            layers: [],
+        }),
+    );
+    const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
+    const callRegistry = jest.fn(({ method }) =>
+        method === 'head'
+            ? { status: 200, headers: { 'docker-content-digest': digest } }
+            : { status: 200, headers: {}, data: body },
+    );
+    registryMocked.callRegistry = callRegistry;
+    await expect(
+        registryMocked.getImageManifestDigest({
+            name: 'image',
+            architecture: 'amd64',
+            os: 'linux',
+            tag: { value: 'latest' },
+            registry: { url: 'url' },
+        }),
+    ).resolves.toStrictEqual({
+        version: 2,
+        digest,
+        configDigest: 'sha256:configDigest',
+    });
+    expect(callRegistry).toHaveBeenCalledTimes(2);
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+            url: 'url/image/manifests/' + 'latest',
+        }),
+    );
+    expect(callRegistry).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+            method: 'head',
+            url: 'url/image/manifests/latest',
+            headers: { Accept: 'application/vnd.oci.image.manifest.v1+json' },
+        }),
+    );
 });
 
 test('getImageManifestDigest should return digest for application/vnd.docker.container.image.v1+json', async () => {
@@ -901,7 +923,7 @@ test('getImageConfig should throw when the manifest has no config digest', async
 });
 
 test('callRegistry should call authenticate', async () => {
-    axios.mockResolvedValue({ data: {} });
+    httpRequest.mockResolvedValue({ data: {} });
     const registryMocked = new Registry();
     registryMocked.log = log;
     const spyAuthenticate = jest.spyOn(registryMocked, 'authenticate');
@@ -914,7 +936,7 @@ test('callRegistry should call authenticate', async () => {
 });
 
 test('callRegistry should send User-Agent header with wud version', async () => {
-    axios.mockResolvedValue({ data: {} });
+    httpRequest.mockResolvedValue({ data: {} });
     const registryMocked = new Registry();
     registryMocked.log = log;
     await registryMocked.callRegistry({
@@ -922,7 +944,7 @@ test('callRegistry should send User-Agent header with wud version', async () => 
         url: 'https://registry.example.com/v2/',
         method: 'get',
     });
-    expect(axios).toHaveBeenCalledWith(
+    expect(httpRequest).toHaveBeenCalledWith(
         expect.objectContaining({
             headers: expect.objectContaining({
                 'User-Agent': getUserAgent(),
@@ -934,22 +956,24 @@ test('callRegistry should send User-Agent header with wud version', async () => 
 describe('proxy handling', () => {
     const originalEnv = { ...process.env };
 
-    beforeEach(() => {
+    beforeEach(async () => {
         delete process.env.HTTP_PROXY;
         delete process.env.HTTPS_PROXY;
         delete process.env.http_proxy;
         delete process.env.https_proxy;
         delete process.env.NO_PROXY;
         delete process.env.no_proxy;
-        axios.mockClear();
+        httpRequest.mockClear();
+        await clearDispatcherCache();
     });
 
-    afterAll(() => {
+    afterAll(async () => {
         process.env = originalEnv;
+        await clearDispatcherCache();
     });
 
-    test('callRegistry should use HttpsProxyAgent when registry has proxy configured', async () => {
-        axios.mockResolvedValue({ data: {} });
+    test('callRegistry should pass configured proxy to httpRequest', async () => {
+        httpRequest.mockResolvedValue({ data: {} });
         const registryMocked = new Registry();
         registryMocked.log = log;
         registryMocked.configuration = {
@@ -960,67 +984,30 @@ describe('proxy handling', () => {
             url: 'https://registry-1.docker.io/v2/',
             method: 'get',
         });
-        expect(axios).toHaveBeenCalledWith(
+        expect(httpRequest).toHaveBeenCalledWith(
             expect.objectContaining({
-                httpsAgent: expect.any(HttpsProxyAgent),
-                proxy: false,
+                proxy: 'http://custom-proxy:3128',
             }),
         );
     });
 
-    test('callRegistry should use HttpsProxyAgent when HTTPS_PROXY environment variable is set', async () => {
+    test('dispatcher should use ProxyAgent when HTTPS_PROXY environment variable is set', () => {
         process.env.HTTPS_PROXY = 'http://corp-proxy:3128';
-        axios.mockResolvedValue({ data: {} });
-        const registryMocked = new Registry();
-        registryMocked.log = log;
-        await registryMocked.callRegistry({
-            image: {},
-            url: 'https://registry-1.docker.io/v2/',
-            method: 'get',
-        });
-        expect(axios).toHaveBeenCalledWith(
-            expect.objectContaining({
-                httpsAgent: expect.any(HttpsProxyAgent),
-                proxy: false,
-            }),
-        );
+        const dispatcher = getDispatcher('https://registry-1.docker.io/v2/');
+        expect(dispatcher).toBeInstanceOf(ProxyAgent);
     });
 
-    test('callRegistry should use SocksProxyAgent when proxy URL is socks', async () => {
+    test('dispatcher should use Socks5ProxyAgent when proxy URL is socks', () => {
         process.env.HTTPS_PROXY = 'socks5://corp-proxy:1080';
-        axios.mockResolvedValue({ data: {} });
-        const registryMocked = new Registry();
-        registryMocked.log = log;
-        await registryMocked.callRegistry({
-            image: {},
-            url: 'https://registry-1.docker.io/v2/',
-            method: 'get',
-        });
-        expect(axios).toHaveBeenCalledWith(
-            expect.objectContaining({
-                httpsAgent: expect.any(SocksProxyAgent),
-                httpAgent: expect.any(SocksProxyAgent),
-                proxy: false,
-            }),
-        );
+        const dispatcher = getDispatcher('https://registry-1.docker.io/v2/');
+        expect(dispatcher).toBeInstanceOf(Socks5ProxyAgent);
     });
 
-    test('callRegistry should not use proxy when NO_PROXY matches registry URL', async () => {
+    test('dispatcher should not use proxy when NO_PROXY matches registry URL', () => {
         process.env.HTTPS_PROXY = 'http://corp-proxy:3128';
         process.env.NO_PROXY = '.docker.io,localhost';
-        axios.mockResolvedValue({ data: {} });
-        const registryMocked = new Registry();
-        registryMocked.log = log;
-        await registryMocked.callRegistry({
-            image: {},
-            url: 'https://registry-1.docker.io/v2/',
-            method: 'get',
-        });
-        expect(axios).toHaveBeenCalledWith(
-            expect.not.objectContaining({
-                proxy: false,
-            }),
-        );
+        const dispatcher = getDispatcher('https://registry-1.docker.io/v2/');
+        expect(dispatcher).toBeUndefined();
     });
 });
 
@@ -1106,7 +1093,7 @@ describe('registry request throttling', () => {
         const requestsBlocked = new Promise((resolve) => {
             releaseRequests = resolve;
         });
-        axios.mockImplementation(async () => {
+        httpRequest.mockImplementation(async () => {
             active += 1;
             maximumActive = Math.max(maximumActive, active);
             await requestsBlocked;
@@ -1121,10 +1108,10 @@ describe('registry request throttling', () => {
         ];
         await new Promise(setImmediate);
 
-        expect(axios).toHaveBeenCalledTimes(2);
+        expect(httpRequest).toHaveBeenCalledTimes(2);
         releaseRequests();
         await Promise.all(requests);
-        expect(axios).toHaveBeenCalledTimes(3);
+        expect(httpRequest).toHaveBeenCalledTimes(3);
         expect(maximumActive).toBe(2);
     });
 
@@ -1135,7 +1122,7 @@ describe('registry request throttling', () => {
         });
         const started = [];
         const releases = {};
-        axios.mockImplementation(
+        httpRequest.mockImplementation(
             (options) =>
                 new Promise((resolve) => {
                     started.push(options.url);
@@ -1178,7 +1165,7 @@ describe('registry request throttling', () => {
         const requestsBlocked = new Promise((resolve) => {
             releaseRequests = resolve;
         });
-        axios.mockImplementation(async () => {
+        httpRequest.mockImplementation(async () => {
             active += 1;
             maximumActive = Math.max(maximumActive, active);
             await requestsBlocked;
@@ -1194,7 +1181,7 @@ describe('registry request throttling', () => {
         ];
         await new Promise(setImmediate);
 
-        expect(axios.mock.calls.map(([options]) => options.url)).toEqual([
+        expect(httpRequest.mock.calls.map(([options]) => options.url)).toEqual([
             'first-1',
             'second-1',
         ]);
@@ -1202,13 +1189,13 @@ describe('registry request throttling', () => {
 
         releaseRequests();
         await Promise.all(requests);
-        expect(axios).toHaveBeenCalledTimes(4);
+        expect(httpRequest).toHaveBeenCalledTimes(4);
     });
 
     test('should honor Retry-After seconds and reuse authentication', async () => {
         const registryMocked = new Registry();
         const error = rateLimitError('2');
-        axios.mockRejectedValueOnce(error).mockResolvedValueOnce({
+        httpRequest.mockRejectedValueOnce(error).mockResolvedValueOnce({
             data: { ok: true },
         });
         const timeout = runTimeoutsImmediately();
@@ -1217,7 +1204,7 @@ describe('registry request throttling', () => {
         await expect(request(registryMocked)).resolves.toEqual({ ok: true });
 
         expect(timeout).toHaveBeenCalledWith(expect.any(Function), 2000);
-        expect(axios).toHaveBeenCalledTimes(2);
+        expect(httpRequest).toHaveBeenCalledTimes(2);
         expect(authenticate).toHaveBeenCalledTimes(1);
     });
 
@@ -1225,7 +1212,7 @@ describe('registry request throttling', () => {
         const registryMocked = new Registry();
         const now = Date.parse('2026-08-20T12:00:00Z');
         jest.spyOn(Date, 'now').mockReturnValue(now);
-        axios
+        httpRequest
             .mockRejectedValueOnce(
                 rateLimitError(new Date(now + 5000).toUTCString()),
             )
@@ -1239,7 +1226,7 @@ describe('registry request throttling', () => {
 
     test('should use exponential backoff with jitter without Retry-After', async () => {
         const registryMocked = new Registry();
-        axios
+        httpRequest
             .mockRejectedValueOnce(rateLimitError())
             .mockRejectedValueOnce(rateLimitError())
             .mockResolvedValueOnce({ data: {} });
@@ -1249,33 +1236,89 @@ describe('registry request throttling', () => {
         await request(registryMocked);
 
         expect(timeout.mock.calls.map((call) => call[1])).toEqual([1500, 3000]);
-        expect(axios).toHaveBeenCalledTimes(3);
+        expect(httpRequest).toHaveBeenCalledTimes(3);
     });
 
     test('should stop after two retries and preserve the original error', async () => {
         const registryMocked = new Registry();
         const error = rateLimitError();
-        axios.mockRejectedValue(error);
+        httpRequest.mockRejectedValue(error);
         runTimeoutsImmediately();
 
         await expect(request(registryMocked)).rejects.toBe(error);
 
-        expect(axios).toHaveBeenCalledTimes(3);
+        expect(httpRequest).toHaveBeenCalledTimes(3);
+    });
+
+    test('should honor sub-second, decimal, and duration-unit Retry-After headers with minimum clamp', async () => {
+        const cases: [string, number][] = [
+            ['421.404µs', 100],
+            ['500ns', 100],
+            ['0', 100],
+            ['250ms', 250],
+            ['0.5', 500],
+            ['1.5s', 1500],
+        ];
+        for (const [headerValue, expectedDelay] of cases) {
+            jest.clearAllMocks();
+            const registryMocked = new Registry();
+            httpRequest
+                .mockRejectedValueOnce(rateLimitError(headerValue))
+                .mockResolvedValueOnce({ data: { ok: true } });
+            const timeout = runTimeoutsImmediately();
+
+            await expect(request(registryMocked)).resolves.toEqual({
+                ok: true,
+            });
+            expect(timeout).toHaveBeenCalledWith(
+                expect.any(Function),
+                expectedDelay,
+            );
+            timeout.mockRestore();
+        }
+    });
+
+    test('should honor case-insensitive plain-object Retry-After header and fall back to backoff when empty', async () => {
+        const registryMocked = new Registry();
+        httpRequest
+            .mockRejectedValueOnce({
+                response: { status: 429, headers: { 'Retry-After': '2' } },
+            })
+            .mockResolvedValueOnce({ data: { ok: true } });
+        const timeout = runTimeoutsImmediately();
+
+        await expect(request(registryMocked)).resolves.toEqual({ ok: true });
+        expect(timeout).toHaveBeenCalledWith(expect.any(Function), 2000);
+
+        jest.clearAllMocks();
+        jest.spyOn(Math, 'random').mockReturnValue(0.5);
+        httpRequest
+            .mockRejectedValueOnce(rateLimitError('   '))
+            .mockResolvedValueOnce({ data: { ok: true } });
+        await expect(request(registryMocked)).resolves.toEqual({ ok: true });
+        expect(timeout).toHaveBeenCalledWith(expect.any(Function), 1500);
     });
 
     test('should not retry non-429 errors or a Retry-After over one minute', async () => {
         const registryMocked = new Registry();
         const timeout = jest.spyOn(global, 'setTimeout');
         const serverError = { response: { status: 500, headers: {} } };
-        axios.mockRejectedValueOnce(serverError);
+        httpRequest.mockRejectedValueOnce(serverError);
 
         await expect(request(registryMocked)).rejects.toBe(serverError);
-        expect(axios).toHaveBeenCalledTimes(1);
+        expect(httpRequest).toHaveBeenCalledTimes(1);
 
         const longRateLimit = rateLimitError('61');
-        axios.mockRejectedValueOnce(longRateLimit);
+        httpRequest.mockRejectedValueOnce(longRateLimit);
         await expect(request(registryMocked)).rejects.toBe(longRateLimit);
-        expect(axios).toHaveBeenCalledTimes(2);
+        expect(httpRequest).toHaveBeenCalledTimes(2);
+
+        const longDurationRateLimit = rateLimitError('2m');
+        httpRequest.mockRejectedValueOnce(longDurationRateLimit);
+        await expect(request(registryMocked)).rejects.toBe(
+            longDurationRateLimit,
+        );
+        expect(httpRequest).toHaveBeenCalledTimes(3);
         expect(timeout).not.toHaveBeenCalled();
     });
 
@@ -1289,8 +1332,11 @@ describe('registry request throttling', () => {
             releaseRetry = callback;
             return 0;
         });
-        axios.mockImplementation((options) => {
-            if (options.url === 'throttled' && axios.mock.calls.length === 1) {
+        httpRequest.mockImplementation((options) => {
+            if (
+                options.url === 'throttled' &&
+                httpRequest.mock.calls.length === 1
+            ) {
                 return Promise.reject(rateLimitError());
             }
             return Promise.resolve({ data: { url: options.url } });
@@ -1299,7 +1345,7 @@ describe('registry request throttling', () => {
         const throttled = request(registryMocked, 'throttled');
         const successful = request(registryMocked, 'successful');
         await expect(successful).resolves.toEqual({ url: 'successful' });
-        expect(axios.mock.calls.map(([options]) => options.url)).toEqual([
+        expect(httpRequest.mock.calls.map(([options]) => options.url)).toEqual([
             'throttled',
             'successful',
         ]);
@@ -2251,7 +2297,8 @@ describe('getTags resilient pagination, caching, and rate limiting', () => {
         setTimeoutSpy.mockRestore();
     });
 
-    test('should recover partial tags when 429 occurs on page 2+ after retries exhausted', async () => {
+    test('should throw 429 error instead of returning or caching partial tags when 429 occurs on page 2+', async () => {
+        registryMocked.configuration = { tagcachettl: 300 };
         const warnSpy = jest.spyOn(registryMocked.log, 'warn');
         let callCount = 0;
         registryMocked.getTagsPage = jest.fn().mockImplementation(() => {
@@ -2269,13 +2316,121 @@ describe('getTags resilient pagination, caching, and rate limiting', () => {
             return Promise.reject(rateLimitError);
         });
 
-        const tags = await registryMocked.getTags(testImage as any);
-        expect(tags).toEqual(['v1.1.0', 'v1.0.0']);
+        await expect(registryMocked.getTags(testImage as any)).rejects.toThrow(
+            'Too Many Requests',
+        );
         expect(warnSpy).toHaveBeenCalledWith(
             expect.stringContaining(
-                'Rate limit reached for test/repo after 1 pages; returning 2 partial tags',
+                'Rate limit reached for test/repo after 1 pages; aborting tag pagination to avoid partial results',
             ),
         );
+        // Partial tags must not have been cached
+        expect(registryMocked.getCachedTags(testImage as any)).toBeUndefined();
+    });
+
+    test('should recover from transient 429 during pagination with Retry-After header and return all pages', async () => {
+        jest.clearAllMocks();
+        const timeout = jest
+            .spyOn(global, 'setTimeout')
+            .mockImplementation((callback) => {
+                callback();
+                return 0;
+            });
+
+        const rateLimitError: any = new Error('Too Many Requests');
+        rateLimitError.response = {
+            status: 429,
+            headers: { 'retry-after': '421.404µs' },
+        };
+
+        httpRequest
+            .mockResolvedValueOnce({
+                data: { tags: ['v3.4.2', 'v4.0.0'] },
+                headers: {
+                    link: '</v2/test/repo/tags/list?last=v4.0.0&n=1000>; rel="next"',
+                },
+            })
+            .mockRejectedValueOnce(rateLimitError)
+            .mockResolvedValueOnce({
+                data: { tags: ['v4.0.1'] },
+                headers: {},
+            });
+
+        const tags = await registryMocked.getTags(testImage as any);
+        expect(tags).toEqual(['v4.0.1', 'v4.0.0', 'v3.4.2']);
+        expect(httpRequest).toHaveBeenCalledTimes(3);
+        expect(timeout).toHaveBeenCalledWith(expect.any(Function), 100);
+        timeout.mockRestore();
+    });
+
+    test('should recover from transient 429 during pagination without Retry-After header using backoff', async () => {
+        jest.clearAllMocks();
+        jest.spyOn(Math, 'random').mockReturnValue(0.5);
+        const timeout = jest
+            .spyOn(global, 'setTimeout')
+            .mockImplementation((callback) => {
+                callback();
+                return 0;
+            });
+
+        const rateLimitError: any = new Error('Too Many Requests');
+        rateLimitError.response = {
+            status: 429,
+            headers: {},
+        };
+
+        httpRequest
+            .mockResolvedValueOnce({
+                data: { tags: ['v3.4.2', 'v4.0.0'] },
+                headers: {
+                    link: '</v2/test/repo/tags/list?last=v4.0.0&n=1000>; rel="next"',
+                },
+            })
+            .mockRejectedValueOnce(rateLimitError)
+            .mockResolvedValueOnce({
+                data: { tags: ['v4.0.1'] },
+                headers: {},
+            });
+
+        const tags = await registryMocked.getTags(testImage as any);
+        expect(tags).toEqual(['v4.0.1', 'v4.0.0', 'v3.4.2']);
+        expect(httpRequest).toHaveBeenCalledTimes(3);
+        expect(timeout).toHaveBeenCalledWith(expect.any(Function), 1500);
+        timeout.mockRestore();
+    });
+
+    test('should throw after exhausting 429 retries during pagination instead of returning partial tags', async () => {
+        jest.clearAllMocks();
+        registryMocked.configuration = { tagcachettl: 300 };
+        const timeout = jest
+            .spyOn(global, 'setTimeout')
+            .mockImplementation((callback) => {
+                callback();
+                return 0;
+            });
+
+        const rateLimitError: any = new Error('Too Many Requests');
+        rateLimitError.response = {
+            status: 429,
+            headers: { 'retry-after': '421.404µs' },
+        };
+
+        httpRequest
+            .mockResolvedValueOnce({
+                data: { tags: ['v3.4.2', 'v4.0.0'] },
+                headers: {
+                    link: '</v2/test/repo/tags/list?last=v4.0.0&n=1000>; rel="next"',
+                },
+            })
+            .mockRejectedValue(rateLimitError);
+
+        await expect(registryMocked.getTags(testImage as any)).rejects.toThrow(
+            'Too Many Requests',
+        );
+        // 1 call for page 1 + 3 calls (1 initial + 2 retries) for page 2
+        expect(httpRequest).toHaveBeenCalledTimes(4);
+        expect(registryMocked.getCachedTags(testImage as any)).toBeUndefined();
+        timeout.mockRestore();
     });
 
     test('should rethrow 429 error when failure occurs on page 1 (zero tags collected)', async () => {
@@ -2415,7 +2570,7 @@ describe('callRegistry defense-in-depth origin guard', () => {
     });
 
     test('should allow same-origin requests when image.registry.url is set', async () => {
-        axios.mockResolvedValueOnce({ data: { tags: ['v1'] } });
+        httpRequest.mockResolvedValueOnce({ data: { tags: ['v1'] } });
         const registryMocked = new Registry();
         registryMocked.log = log;
         const authenticateSpy = jest.spyOn(registryMocked, 'authenticate');
@@ -2430,7 +2585,7 @@ describe('callRegistry defense-in-depth origin guard', () => {
 
         expect(result).toEqual({ tags: ['v1'] });
         expect(authenticateSpy).toHaveBeenCalledTimes(1);
-        expect(axios).toHaveBeenCalledTimes(1);
+        expect(httpRequest).toHaveBeenCalledTimes(1);
     });
 
     test.each([
@@ -2439,7 +2594,7 @@ describe('callRegistry defense-in-depth origin guard', () => {
         ['scheme downgrade URL', 'http://ghcr.io/v2/org/app/tags/list'],
         ['non-HTTP protocol URL', 'file:///etc/passwd'],
     ])(
-        'should reject %s before calling authenticate or axios',
+        'should reject %s before calling authenticate or httpRequest',
         async (_label, targetUrl) => {
             const registryMocked = new Registry();
             registryMocked.log = log;
@@ -2456,7 +2611,7 @@ describe('callRegistry defense-in-depth origin guard', () => {
             ).rejects.toThrow(/Cross-origin registry request rejected/);
 
             expect(authenticateSpy).not.toHaveBeenCalled();
-            expect(axios).not.toHaveBeenCalled();
+            expect(httpRequest).not.toHaveBeenCalled();
         },
     );
 });
@@ -2574,5 +2729,297 @@ describe('OCI digest validation', () => {
             ),
         ).rejects.toThrow(/Invalid OCI digest/);
         expect(callRegistrySpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('Metadata caches & resolveUpdateCandidatesByKind custom resolver (#1685)', () => {
+    const manifestDigest =
+        'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const configDigest =
+        'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const indexDigestA =
+        'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+    const indexDigestB =
+        'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+    const sampleImage = {
+        name: 'org/app',
+        registry: { name: 'hub', url: 'https://registry-1.docker.io/v2' },
+        tag: { value: '1.2.0', semver: true },
+        digest: { watch: false },
+        architecture: 'amd64',
+        os: 'linux',
+    };
+
+    test('getImageConfig caches by manifestDigest, skips errors, and clears on clearTagCache', async () => {
+        const registryMocked = new Registry();
+        registryMocked.log = log;
+        const callRegistrySpy = jest
+            .fn()
+            .mockRejectedValueOnce(new Error('transient error'))
+            .mockResolvedValueOnce({
+                created: '2026-01-01T00:00:00.000Z',
+                config: {
+                    Labels: { 'org.opencontainers.image.version': '1.2.0' },
+                },
+            });
+        registryMocked.callRegistry = callRegistrySpy;
+
+        // Error is never cached
+        await expect(
+            registryMocked.getImageConfig(
+                sampleImage,
+                manifestDigest,
+                configDigest,
+                undefined,
+                { allowCache: true },
+            ),
+        ).rejects.toThrow('transient error');
+
+        // Cold call fetches blob
+        const first = await registryMocked.getImageConfig(
+            sampleImage,
+            manifestDigest,
+            configDigest,
+            undefined,
+            { allowCache: true },
+        );
+        expect(first).toEqual({
+            created: '2026-01-01T00:00:00.000Z',
+            version: '1.2.0',
+        });
+        expect(callRegistrySpy).toHaveBeenCalledTimes(2);
+
+        // Warm hit does not call registry
+        const second = await registryMocked.getImageConfig(
+            sampleImage,
+            manifestDigest,
+            configDigest,
+            undefined,
+            { allowCache: true },
+        );
+        expect(second).toEqual(first);
+        expect(callRegistrySpy).toHaveBeenCalledTimes(2);
+
+        // clearTagCache evicts imageConfigCache
+        registryMocked.clearTagCache();
+        callRegistrySpy.mockResolvedValueOnce({
+            created: '2026-01-01T00:00:00.000Z',
+            config: {},
+        });
+        await registryMocked.getImageConfig(
+            sampleImage,
+            manifestDigest,
+            configDigest,
+            undefined,
+            { allowCache: true },
+        );
+        expect(callRegistrySpy).toHaveBeenCalledTimes(3);
+    });
+
+    test('getImageManifestDigest uses HEAD cache when allowHeadCache=true and falls back to GET on digest change or HEAD failure', async () => {
+        const registryMocked = new Registry();
+        registryMocked.log = log;
+        const indexBody = {
+            schemaVersion: 2,
+            mediaType: 'application/vnd.oci.image.index.v1+json',
+            manifests: [
+                {
+                    digest: manifestDigest,
+                    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+                    platform: { architecture: 'amd64', os: 'linux' },
+                },
+            ],
+        };
+        const callRegistrySpy = jest
+            .fn()
+            // 1. Cold GET index
+            .mockResolvedValueOnce({
+                status: 200,
+                data: Buffer.from(JSON.stringify(indexBody)),
+                headers: { 'docker-content-digest': indexDigestA },
+            })
+            // 2. Cold HEAD child manifest
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': manifestDigest },
+            })
+            // 3. Warm HEAD tag -> matches indexDigestA!
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': indexDigestA },
+            })
+            // 4. HEAD tag -> digest changed to indexDigestB!
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': indexDigestB },
+            })
+            // 5. Fallback GET index
+            .mockResolvedValueOnce({
+                status: 200,
+                data: Buffer.from(JSON.stringify(indexBody)),
+                headers: { 'docker-content-digest': indexDigestB },
+            })
+            // 6. Fallback HEAD child manifest
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': manifestDigest },
+            })
+            // 7. HEAD tag throws -> falls back to GET
+            .mockRejectedValueOnce(new Error('HEAD unsupported'))
+            // 8. Fallback GET index
+            .mockResolvedValueOnce({
+                status: 200,
+                data: Buffer.from(JSON.stringify(indexBody)),
+                headers: { 'docker-content-digest': indexDigestB },
+            })
+            // 9. Fallback HEAD child manifest
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': manifestDigest },
+            });
+        registryMocked.callRegistry = callRegistrySpy;
+
+        // Cold call
+        const first = await registryMocked.getImageManifestDigest(
+            sampleImage,
+            undefined,
+            false,
+            { allowHeadCache: true },
+        );
+        expect(first).toEqual({
+            digest: manifestDigest,
+            indexDigest: indexDigestA,
+            version: 2,
+        });
+        expect(callRegistrySpy).toHaveBeenCalledTimes(2);
+
+        // Warm hit: only 1 HEAD request, 0 GET!
+        const second = await registryMocked.getImageManifestDigest(
+            sampleImage,
+            undefined,
+            false,
+            { allowHeadCache: true },
+        );
+        expect(second).toEqual(first);
+        expect(callRegistrySpy).toHaveBeenCalledTimes(3);
+        expect(callRegistrySpy.mock.calls[2][0].method).toBe('head');
+
+        // Tag moved to new digest -> HEAD miss -> fallback GET
+        const third = await registryMocked.getImageManifestDigest(
+            sampleImage,
+            undefined,
+            false,
+            { allowHeadCache: true },
+        );
+        expect(third.indexDigest).toBe(indexDigestB);
+        expect(callRegistrySpy).toHaveBeenCalledTimes(6);
+
+        // HEAD failure -> fallback GET
+        const fourth = await registryMocked.getImageManifestDigest(
+            sampleImage,
+            undefined,
+            false,
+            { allowHeadCache: true },
+        );
+        expect(fourth.indexDigest).toBe(indexDigestB);
+        expect(callRegistrySpy).toHaveBeenCalledTimes(9);
+    });
+
+    test('resolveUpdateCandidatesByKind delegates to optional resolveKindTags resolver', async () => {
+        const registryMocked = new Registry();
+        const resolveKindTags = jest.fn(async (tags: string[]) => tags[1]);
+        const candidates = await resolveUpdateCandidatesByKind(
+            registryMocked,
+            {
+                image: { tag: { value: '1.0.0', semver: true } },
+            },
+            ['2.0.0', '1.2.0', '1.1.0'],
+            '2.0.0',
+            undefined,
+            resolveKindTags,
+        );
+        expect(candidates).toEqual({ major: '2.0.0', minor: '1.1.0' });
+        expect(resolveKindTags).toHaveBeenCalledWith(['1.2.0', '1.1.0']);
+    });
+
+    test('getImageConfig extracts sanitized org.opencontainers.image.revision in default and selection branches', async () => {
+        const registryMocked = new Registry();
+        const image = {
+            name: 'org/app',
+            registry: { name: 'hub', url: 'https://registry-1.docker.io/v2' },
+            tag: { value: '1.0.0', semver: true },
+            digest: { watch: false },
+            architecture: 'amd64',
+            os: 'linux',
+        };
+        const digest =
+            'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        const configDigest =
+            'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+        // Default branch
+        jest.spyOn(registryMocked, 'callRegistry').mockResolvedValueOnce({
+            created: '2026-01-01T00:00:00Z',
+            config: {
+                Labels: {
+                    'org.opencontainers.image.version': '1.2.3',
+                    'org.opencontainers.image.revision': '  deadbeef1234  ',
+                },
+            },
+        });
+        const defaultConfig = await registryMocked.getImageConfig(
+            image as any,
+            digest,
+            configDigest,
+        );
+        expect(defaultConfig).toEqual({
+            created: '2026-01-01T00:00:00Z',
+            version: '1.2.3',
+            revision: 'deadbeef1234',
+        });
+
+        // Selection branch
+        const blobJson = JSON.stringify({
+            created: '2026-01-02T00:00:00Z',
+            os: 'linux',
+            architecture: 'amd64',
+            config: {
+                Labels: {
+                    'org.opencontainers.image.version': '1.2.4',
+                    'org.opencontainers.image.revision': 'cafebabe5678',
+                },
+            },
+        });
+        const blobBuffer = Buffer.from(blobJson, 'utf-8');
+        const blobSha =
+            'sha256:' +
+            require('crypto')
+                .createHash('sha256')
+                .update(blobBuffer)
+                .digest('hex');
+
+        jest.spyOn(registryMocked, 'callRegistry').mockResolvedValueOnce(
+            blobBuffer,
+        );
+        const selectionConfig = await registryMocked.getImageConfig(
+            image as any,
+            digest,
+            undefined,
+            {
+                source: 'label:org.opencontainers.image.version',
+                target: {
+                    config: {
+                        digest: blobSha,
+                        size: blobBuffer.length,
+                        mediaType: 'application/vnd.oci.image.config.v1+json',
+                    },
+                },
+            },
+        );
+        expect(selectionConfig).toEqual({
+            created: '2026-01-02T00:00:00.000Z',
+            version: '1.2.4',
+            revision: 'cafebabe5678',
+        });
     });
 });

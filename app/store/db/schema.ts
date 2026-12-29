@@ -51,6 +51,7 @@ export const containers = sqliteTable('containers', {
     delayMinor: text('delay_minor'),
     delayMajor: text('delay_major'),
     delayFrom: text('delay_from'),
+    delayStrategy: text('delay_strategy'),
     createdAt: text('created_at').default(sql`(CURRENT_TIMESTAMP)`),
     updatedAt: text('updated_at').default(sql`(CURRENT_TIMESTAMP)`),
 });
@@ -78,6 +79,7 @@ export const containerImages = sqliteTable('container_images', {
     variant: text('variant'),
     created: text('created'),
     version: text('version'),
+    revision: text('revision'),
     // Upstream (base) image tracked by a locally built container (#664)
     upstream: text('upstream', { mode: 'json' }).$type<{
         ref: string;
@@ -101,6 +103,7 @@ export const containerResultsHistory = sqliteTable(
         created: text('created'),
         detectedAt: text('detected_at'),
         version: text('version'),
+        revision: text('revision'),
         link: text('link'),
         candidates: text('candidates', { mode: 'json' }).$type<{
             major?: string;

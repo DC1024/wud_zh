@@ -41,11 +41,6 @@ jest.mock('../registry', () => ({
     })),
 }));
 
-jest.mock('getmac', () => jest.fn(() => '00:00:00:00:00:00'));
-jest.mock('uuid', () => ({
-    v5: jest.fn(() => '12345678-1234-5678-1234-567812345678'),
-}));
-
 jest.mock('../configuration', () => ({
     getVersion: jest.fn(() => '1.0.0'),
     getLogLevel: jest.fn(() => 'info'),
@@ -282,10 +277,83 @@ describe('API Auth', () => {
         });
 
         test('should fall back to the version and MAC-bound secret when unset', () => {
-            expect(auth.getSessionSecretKey()).toBe(
-                '12345678-1234-5678-1234-567812345678',
-            );
-            expect(configuration.getVersion).toHaveBeenCalled();
+            const os = require('os');
+            const spy = jest.spyOn(os, 'networkInterfaces').mockReturnValue({
+                eth0: [
+                    {
+                        address: '192.168.1.10',
+                        netmask: '255.255.255.0',
+                        family: 'IPv4',
+                        mac: '00:00:00:00:00:00',
+                        internal: false,
+                        cidr: '192.168.1.10/24',
+                    },
+                ],
+            });
+            try {
+                expect(auth.getSessionSecretKey()).toBe(
+                    'b4a45188-eae4-5cf4-84f4-964a0c1edfda',
+                );
+                expect(configuration.getVersion).toHaveBeenCalled();
+            } finally {
+                spy.mockRestore();
+            }
+        });
+
+        test('uuidv5 matches RFC 4122 standard test vector byte-for-byte', () => {
+            expect(
+                auth.uuidv5(
+                    'python.org',
+                    '6ba7b810-9dad-11d1-80b4-00c04fd430c8',
+                ),
+            ).toBe('886313e1-3b8a-5372-9b90-0c9aee199e5d');
+            expect(
+                auth.uuidv5(
+                    'wud.1.0.0.00:00:00:00:00:00',
+                    'dee41e92-5fc4-460e-beec-528c9ea7d760',
+                ),
+            ).toBe('b4a45188-eae4-5cf4-84f4-964a0c1edfda');
+        });
+
+        test('getMacAddress selects first non-internal non-zero MAC deterministically', () => {
+            const os = require('os');
+            const spy = jest.spyOn(os, 'networkInterfaces').mockReturnValue({
+                lo: [
+                    {
+                        address: '127.0.0.1',
+                        netmask: '255.0.0.0',
+                        family: 'IPv4',
+                        mac: '00:00:00:00:00:00',
+                        internal: true,
+                        cidr: '127.0.0.1/8',
+                    },
+                ],
+                eth1: [
+                    {
+                        address: '10.0.0.2',
+                        netmask: '255.255.255.0',
+                        family: 'IPv4',
+                        mac: 'aa:bb:cc:dd:ee:ff',
+                        internal: false,
+                        cidr: '10.0.0.2/24',
+                    },
+                ],
+                eth0: [
+                    {
+                        address: '10.0.0.1',
+                        netmask: '255.255.255.0',
+                        family: 'IPv4',
+                        mac: '11:22:33:44:55:66',
+                        internal: false,
+                        cidr: '10.0.0.1/24',
+                    },
+                ],
+            });
+            try {
+                expect(auth.getMacAddress()).toBe('11:22:33:44:55:66');
+            } finally {
+                spy.mockRestore();
+            }
         });
     });
 
@@ -500,6 +568,82 @@ describe('API Auth', () => {
             expect(await auth.rotateSession(req, sessionUser)).toBe(
                 'sid-plain',
             );
+        });
+    });
+
+    describe('BearerStrategy', () => {
+        const makeStrategy = (verify: any) => {
+            const strategy = new auth.BearerStrategy(verify);
+            strategy.success = jest.fn();
+            strategy.fail = jest.fn();
+            strategy.error = jest.fn();
+            return strategy;
+        };
+
+        test('should fail with 401 when authorization header is missing', () => {
+            const verify = jest.fn();
+            const strategy = makeStrategy(verify);
+            strategy.authenticate({ headers: {} } as any);
+            expect(strategy.fail).toHaveBeenCalledWith(401);
+            expect(verify).not.toHaveBeenCalled();
+        });
+
+        test('should fail with 400 when authorization header is malformed', () => {
+            const verify = jest.fn();
+            const strategy = makeStrategy(verify);
+            strategy.authenticate({
+                headers: { authorization: 'Bearer' },
+            } as any);
+            expect(strategy.fail).toHaveBeenCalledWith(400);
+            expect(verify).not.toHaveBeenCalled();
+        });
+
+        test('should fail with 401 when scheme is not Bearer or token is empty', () => {
+            const verify = jest.fn();
+            const strategy = makeStrategy(verify);
+            strategy.authenticate({
+                headers: { authorization: 'Basic dXNlcjpwYXNz' },
+            } as any);
+            expect(strategy.fail).toHaveBeenCalledWith(401);
+
+            strategy.authenticate({
+                headers: { authorization: 'Bearer ' },
+            } as any);
+            expect(strategy.fail).toHaveBeenCalledTimes(2);
+            expect(verify).not.toHaveBeenCalled();
+        });
+
+        test('should succeed when verify returns a user', () => {
+            const user = { id: 'u1', username: 'alice' };
+            const strategy = makeStrategy((token: string, done: any) => {
+                expect(token).toBe('my-secret-token');
+                done(null, user);
+            });
+            strategy.authenticate({
+                headers: { authorization: 'Bearer my-secret-token' },
+            } as any);
+            expect(strategy.success).toHaveBeenCalledWith(user);
+        });
+
+        test('should fail with 401 when verify returns false', () => {
+            const strategy = makeStrategy((_token: string, done: any) => {
+                done(null, false);
+            });
+            strategy.authenticate({
+                headers: { authorization: 'bearer invalid-token' },
+            } as any);
+            expect(strategy.fail).toHaveBeenCalledWith(401);
+        });
+
+        test('should call error when verify passes an error', () => {
+            const err = new Error('db failure');
+            const strategy = makeStrategy((_token: string, done: any) => {
+                done(err);
+            });
+            strategy.authenticate({
+                headers: { authorization: 'Bearer some-token' },
+            } as any);
+            expect(strategy.error).toHaveBeenCalledWith(err);
         });
     });
 });

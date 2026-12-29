@@ -11,7 +11,7 @@
       <div class="d-flex align-center justify-space-between flex-wrap" style="gap: 8px">
         <div>
           <div class="font-weight-medium">{{ $t('update.coolingDownTitle') }}</div>
-          <div class="text-caption">
+          <div class="text-body-small">
             {{ $t('update.coolingDownText', { until: coolingDownUntilText }) }}
           </div>
         </div>
@@ -37,7 +37,7 @@
       class="mb-3"
     >
       <div class="font-weight-medium">{{ $t('update.rebuildRequiredTitle') }}</div>
-      <div class="text-caption">
+      <div class="text-body-small">
         {{
           $t('update.rebuildRequiredText', {
             name: upstream.name,
@@ -57,7 +57,7 @@
       class="mb-3"
     >
       <div class="font-weight-medium">{{ $t('update.snoozedTitle') }}</div>
-      <div class="text-caption">
+      <div class="text-body-small">
         {{ $t('update.snoozedText', { version: snoozedVersion, until: snoozedUntilText }) }}
       </div>
     </v-alert>
@@ -87,7 +87,7 @@
                 <v-icon size="small">mdi-clipboard</v-icon>
               </v-btn>
             </template>
-            <span class="text-caption">{{ $t('containers.copyToClipboard') }}</span>
+            <span class="text-body-small">{{ $t('containers.copyToClipboard') }}</span>
           </v-tooltip>
         </v-list-item-subtitle>
       </v-list-item>
@@ -137,7 +137,7 @@
                 <v-icon size="small">mdi-clipboard</v-icon>
               </v-btn>
             </template>
-            <span class="text-caption">{{ $t('containers.copyToClipboard') }}</span>
+            <span class="text-body-small">{{ $t('containers.copyToClipboard') }}</span>
           </v-tooltip>
         </v-list-item-subtitle>
       </v-list-item>

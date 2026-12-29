@@ -7,7 +7,7 @@
     <v-card class="rounded-lg">
       <v-toolbar color="primary" density="compact" class="px-2">
         <v-icon class="mr-2">mdi-package-down</v-icon>
-        <v-toolbar-title class="text-subtitle-1 font-weight-bold">
+        <v-toolbar-title class="text-title-medium font-weight-bold">
           {{
             $t('containers.batchTitle', {
               n: containers.length,
@@ -32,7 +32,7 @@
           variant="tonal"
           density="compact"
           icon="mdi-layers-outline"
-          class="mb-3 text-caption"
+          class="mb-3 text-body-small"
         >
           {{ $t('containers.batchStackHint') }}
         </v-alert>
@@ -52,7 +52,7 @@
             </template>
             <div class="d-flex align-center justify-space-between flex-wrap" style="gap: 8px">
               <div class="batch-update-item-main">
-                <div class="text-body-2 font-weight-medium">
+                <div class="text-body-medium font-weight-medium">
                   {{ container.displayName || container.name }}
                   <v-chip
                     v-if="container.stack"
@@ -65,7 +65,7 @@
                     {{ container.stack }}
                   </v-chip>
                 </div>
-                <div class="text-caption text-grey">
+                <div class="text-body-small text-medium-emphasis">
                   {{ container.image?.name || container.image?.path || '' }}
                 </div>
               </div>
@@ -76,7 +76,7 @@
                       {{ currentVersion(container) }}
                     </v-chip>
                   </template>
-                  <span class="text-caption">{{ currentVersionTooltip(container) }}</span>
+                  <span class="text-body-small">{{ currentVersionTooltip(container) }}</span>
                 </v-tooltip>
                 <v-chip v-else label size="x-small" variant="outlined" color="info">
                   {{ currentVersion(container) }}
@@ -88,7 +88,7 @@
                       {{ newVersion(container) }}
                     </v-chip>
                   </template>
-                  <span class="text-caption">{{ newVersionTooltip(container) }}</span>
+                  <span class="text-body-small">{{ newVersionTooltip(container) }}</span>
                 </v-tooltip>
                 <v-chip v-else label size="x-small" variant="flat" color="primary">
                   {{ newVersion(container) }}
@@ -105,7 +105,7 @@
             size="24"
             class="mr-2"
           />
-          <span class="text-caption text-grey">{{ $t('containers.loadingTriggers') }}</span>
+          <span class="text-body-small text-medium-emphasis">{{ $t('containers.loadingTriggers') }}</span>
         </div>
 
         <v-alert
@@ -113,7 +113,7 @@
           type="warning"
           variant="tonal"
           density="compact"
-          class="mt-3 text-caption"
+          class="mt-3 text-body-small"
         >
           {{ $t('containers.batchNoCommandTrigger') }}
         </v-alert>
@@ -123,7 +123,7 @@
           type="warning"
           variant="tonal"
           density="compact"
-          class="mt-3 text-caption"
+          class="mt-3 text-body-small"
         >
           {{ $t('containers.batchNoUpdateTrigger') }}
         </v-alert>
@@ -135,8 +135,8 @@
           <div class="d-flex align-center">
             <v-icon color="primary" size="small" class="mr-2">mdi-cog-play-outline</v-icon>
             <div>
-              <div class="text-caption text-grey">{{ $t('containers.targetTrigger') }}</div>
-              <div class="text-body-2 font-weight-medium">
+              <div class="text-body-small text-medium-emphasis">{{ $t('containers.targetTrigger') }}</div>
+              <div class="text-body-medium font-weight-medium">
                 {{ singleTriggerLabel }}
               </div>
             </div>

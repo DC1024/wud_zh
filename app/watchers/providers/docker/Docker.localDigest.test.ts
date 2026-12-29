@@ -1,4 +1,8 @@
-import axios, { AxiosError, type AxiosRequestConfig } from 'axios';
+import {
+    HttpError,
+    type HttpRequestOptions,
+    httpRequest,
+} from '../../../http/client';
 import Docker from './Docker';
 import Swarm from '../swarm/Swarm';
 import Kubernetes from '../kubernetes/Kubernetes';
@@ -10,10 +14,9 @@ import { closeDatabase, initDatabase } from '../../../store/db';
 import { validate } from '../../../model/container';
 import { resolveLocalManifestDigest } from '../../localManifestDigest';
 
-jest.mock('axios', () => ({
-    ...jest.requireActual('axios'),
-    __esModule: true,
-    default: jest.fn(),
+jest.mock('../../../http/client', () => ({
+    ...jest.requireActual('../../../http/client'),
+    httpRequest: jest.fn(),
 }));
 jest.mock('@kubernetes/client-node', () => ({
     KubeConfig: jest.fn(),
@@ -59,22 +62,33 @@ function mockRegistry({
 } = {}) {
     const requests: string[] = [];
     let authentications = 0;
-    jest.mocked(axios).mockImplementation(
-        async (input: string | AxiosRequestConfig) => {
-            if (typeof input === 'string')
-                throw new Error('Unplanned Axios overload');
-            const options = input;
-            const { method, url } = options;
-            function response(status: number, data?: object, headers = {}) {
-                return { status, data, headers, config: options };
+    jest.mocked(httpRequest).mockImplementation(
+        async (options: HttpRequestOptions) => {
+            const method = (options.method ?? 'GET').toLowerCase();
+            const { url } = options;
+            function response(
+                status: number,
+                data?: object,
+                headers: Record<string, string> = {},
+            ) {
+                if (options.responseType === 'buffer' && data)
+                    data = Buffer.from(JSON.stringify(data));
+                return {
+                    status,
+                    data,
+                    headers: new Headers(headers),
+                    url,
+                };
             }
             function fail(status: number): never {
-                const error = new AxiosError('HTTP ' + status);
-                Object.assign(error, {
-                    config: options,
-                    response: response(status),
+                throw new HttpError({
+                    status,
+                    statusText: 'Error',
+                    headers: new Headers(),
+                    data: undefined,
+                    url,
+                    method: options.method ?? 'GET',
                 });
-                throw error;
             }
             const schema1 = {
                 schemaVersion: 1,
@@ -406,6 +420,55 @@ describe.each([Docker, Swarm, Kubernetes, Nomad])('%p', (Provider) => {
             expect(recovered.container.updateAvailable).toBe(false);
             expect(recovered.changed).toBe(false);
             expect(store.getContainer(id)?.updateAvailable).toBe(false);
+        });
+    });
+
+    test.each(['404', 'auth-404', 'head-404'] as const)(
+        'only the immutable manifest GET can use a 404 fallback for tag aliases (%s)',
+        async (failure) => {
+            mockRegistry({ failure, newLeaf: remoteLeaf });
+            const input = fixture();
+            input.labels['wud.version.source'] = 'tag:semver';
+            const { container } = await watcher().watchContainer(input);
+            expect(container.updateAvailable).toBe(failure === '404');
+            expect(container.image.version).toBeUndefined();
+            if (failure === '404') {
+                expect(container.image.digest.value).toBe(localIndex);
+                expect(container.error).toBeUndefined();
+            } else {
+                expect(container.error?.message).toContain(
+                    'Registry image metadata unavailable',
+                );
+            }
+        },
+    );
+
+    test('a failed check clears saved aliases but preserves the prior detection and build dates', async () => {
+        const input = fixture();
+        input.labels['wud.version.source'] = 'tag:semver';
+        input.image.version = '1.0.0';
+        input.result = {
+            tag: 'stable',
+            digest: remoteLeaf,
+            created: newerDate,
+            version: '2.0.0',
+        };
+        store.insertContainer(input);
+        const previous = store.getContainer(id)!;
+        const { detectedAt } = previous.result;
+        expect(previous.result.version).toBe('2.0.0');
+        jest.spyOn(hub, 'getImageManifestDigest').mockRejectedValue(
+            new Error('unavailable'),
+        );
+        const { container } = await watcher().watchContainer(previous);
+        expect(container.error).toBeDefined();
+        const stored = store.getContainer(id)!;
+        expect(stored.image.version).toBeUndefined();
+        expect(stored.result.version).toBeUndefined();
+        expect(stored.result).toMatchObject({
+            digest: remoteLeaf,
+            created: newerDate,
+            detectedAt,
         });
     });
 

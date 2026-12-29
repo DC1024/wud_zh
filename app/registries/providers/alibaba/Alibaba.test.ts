@@ -1,9 +1,26 @@
-// @ts-nocheck
 import Alibaba from './Alibaba';
+import { ContainerImage } from '../../../model/container';
 import { testRegistryProvider } from '../RegistryTestHelper';
 
-// The Bearer handshake lives in DockerRegistryV2 and issues plain axios calls.
-jest.mock('axios', () => jest.fn());
+jest.mock('../../../http/client', () => {
+    const actual = jest.requireActual('../../../http/client');
+    return { ...actual, httpRequest: jest.fn() };
+});
+import { HttpError, httpRequest } from '../../../http/client';
+
+const mockedHttpRequest = httpRequest as unknown as jest.Mock;
+
+const makeAcrChallenge = () =>
+    new HttpError({
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: new Headers({
+            'www-authenticate':
+                'Bearer realm="https://auth.aliyuncs.com/token",service="registry.cn-hangzhou.aliyuncs.com"',
+        }),
+        data: undefined,
+        url: 'https://registry.cn-hangzhou.aliyuncs.com/v2/',
+    });
 
 const validConfig = {
     username: 'aliyun-user',
@@ -25,7 +42,6 @@ test('validateConfiguration should accept username and password config', () => {
     }).not.toThrow();
 });
 
-// Upstream 9.7.0 (fixes #1519): token / auth based configurations are valid.
 test('validateConfiguration should accept username and token config', () => {
     expect(() => {
         alibaba.validateConfiguration({
@@ -51,13 +67,245 @@ test('validateConfiguration should accept token-only config', () => {
     }).not.toThrow();
 });
 
+describe('Alibaba ACR Bearer authentication', () => {
+    const image = {
+        name: 'my-ns/my-app',
+        registry: { url: 'https://registry.cn-hangzhou.aliyuncs.com/v2' },
+    } as ContainerImage;
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        alibaba.clearBearerTokenCache();
+        alibaba.configuration = validConfig;
+    });
+
+    test('should exchange the ACR challenge for a Bearer token with username/password', async () => {
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'acr-bearer-token' },
+        });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        // Probing /v2/ must normalize the registry URL (no double /v2/v2/)
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            1,
+            expect.objectContaining({
+                method: 'GET',
+                url: 'https://registry.cn-hangzhou.aliyuncs.com/v2/',
+            }),
+        );
+        // Token exchange request sent to realm with Basic auth
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({
+                method: 'GET',
+                url: 'https://auth.aliyuncs.com/token?service=registry.cn-hangzhou.aliyuncs.com&scope=repository%3Amy-ns%2Fmy-app%3Apull',
+                headers: expect.objectContaining({
+                    Authorization: `Basic ${Buffer.from('aliyun-user:aliyun-password', 'utf-8').toString('base64')}`,
+                }),
+            }),
+        );
+        expect(result.headers.Authorization).toBe('Bearer acr-bearer-token');
+    });
+
+    test('should exchange the ACR challenge for a Bearer token with username/token', async () => {
+        alibaba.configuration = {
+            username: 'aliyun-user',
+            token: 'aliyun-token',
+        };
+
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'acr-bearer-from-token' },
+        });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({
+                headers: expect.objectContaining({
+                    Authorization: `Basic ${Buffer.from('aliyun-user:aliyun-token', 'utf-8').toString('base64')}`,
+                }),
+            }),
+        );
+        expect(result.headers.Authorization).toBe(
+            'Bearer acr-bearer-from-token',
+        );
+    });
+
+    test('should exchange the ACR challenge for a Bearer token with auth string', async () => {
+        const rawAuth = Buffer.from('aliyun-user:auth-pass', 'utf-8').toString(
+            'base64',
+        );
+        alibaba.configuration = { auth: rawAuth };
+
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'acr-bearer-from-auth' },
+        });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({
+                headers: expect.objectContaining({
+                    Authorization: `Basic ${rawAuth}`,
+                }),
+            }),
+        );
+        expect(result.headers.Authorization).toBe(
+            'Bearer acr-bearer-from-auth',
+        );
+    });
+
+    test('should support anonymous token exchange for public repos when no credentials are configured', async () => {
+        alibaba.configuration = {};
+
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'anonymous-acr-token' },
+        });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({
+                method: 'GET',
+                url: 'https://auth.aliyuncs.com/token?service=registry.cn-hangzhou.aliyuncs.com&scope=repository%3Amy-ns%2Fmy-app%3Apull',
+            }),
+        );
+        // Anonymous request must NOT send Authorization header to token endpoint
+        const tokenCallHeaders = (mockedHttpRequest.mock.calls[1][0] as any)
+            .headers;
+        expect(tokenCallHeaders.Authorization).toBeUndefined();
+        expect(result.headers.Authorization).toBe('Bearer anonymous-acr-token');
+    });
+
+    test('should use static Bearer token directly when configured without username', async () => {
+        alibaba.configuration = {
+            token: 'pre-issued-bearer-token',
+        };
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(mockedHttpRequest).not.toHaveBeenCalled();
+        expect(result.headers.Authorization).toBe(
+            'Bearer pre-issued-bearer-token',
+        );
+    });
+
+    test('should cache Bearer token and reuse it on subsequent calls', async () => {
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'cached-acr-token', expires_in: 3600 },
+        });
+
+        const firstResult = await alibaba.authenticate(image, { headers: {} });
+        expect(firstResult.headers.Authorization).toBe(
+            'Bearer cached-acr-token',
+        );
+        expect(mockedHttpRequest).toHaveBeenCalledTimes(2);
+
+        // Second call should return cached token without invoking httpRequest
+        const secondResult = await alibaba.authenticate(image, { headers: {} });
+        expect(secondResult.headers.Authorization).toBe(
+            'Bearer cached-acr-token',
+        );
+        expect(mockedHttpRequest).toHaveBeenCalledTimes(2);
+    });
+
+    test('should support access_token field in token response', async () => {
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { access_token: 'acr-access-token' },
+        });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+        expect(result.headers.Authorization).toBe('Bearer acr-access-token');
+    });
+
+    test('should fall back to Basic when Bearer token exchange fails and credentials exist', async () => {
+        // Ping succeeds (no 401 challenge)
+        mockedHttpRequest.mockResolvedValueOnce({ status: 200 });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(result.headers.Authorization).toBe(
+            `Basic ${Buffer.from('aliyun-user:aliyun-password', 'utf-8').toString('base64')}`,
+        );
+    });
+
+    test('should fall back to Basic auth when the challenge probe errors', async () => {
+        // Ping fails with a non-401 status (e.g. 500): no challenge can be read.
+        mockedHttpRequest.mockRejectedValueOnce(
+            new HttpError({
+                status: 500,
+                statusText: 'Internal Server Error',
+                headers: new Headers(),
+                data: undefined,
+                url: 'https://registry.cn-hangzhou.aliyuncs.com/v2/',
+            }),
+        );
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(result.headers.Authorization).toBe(
+            `Basic ${Buffer.from('aliyun-user:aliyun-password', 'utf-8').toString('base64')}`,
+        );
+    });
+
+    test('should return unauthenticated request options when Bearer exchange fails without credentials', async () => {
+        alibaba.configuration = {};
+        mockedHttpRequest.mockResolvedValueOnce({ status: 200 });
+
+        const result = await alibaba.authenticate(image, { headers: {} });
+
+        expect(result.headers.Authorization).toBeUndefined();
+    });
+
+    test('should handle registry URL without protocol or trailing /v2', async () => {
+        const rawImage = {
+            name: 'my-ns/my-app',
+            registry: { url: 'registry.cn-hangzhou.aliyuncs.com' },
+        } as ContainerImage;
+
+        mockedHttpRequest.mockRejectedValueOnce(makeAcrChallenge());
+        mockedHttpRequest.mockResolvedValueOnce({
+            data: { token: 'raw-url-token' },
+        });
+
+        const result = await alibaba.authenticate(rawImage, { headers: {} });
+
+        expect(mockedHttpRequest).toHaveBeenNthCalledWith(
+            1,
+            expect.objectContaining({
+                method: 'GET',
+                url: 'https://registry.cn-hangzhou.aliyuncs.com/v2/',
+            }),
+        );
+        expect(result.headers.Authorization).toBe('Bearer raw-url-token');
+    });
+
+    test('should fall back gracefully when image or registry url is missing', async () => {
+        const result = await alibaba.authenticate(undefined as any, {
+            headers: {},
+        });
+        expect(result.headers.Authorization).toBe(
+            `Basic ${Buffer.from('aliyun-user:aliyun-password', 'utf-8').toString('base64')}`,
+        );
+    });
+});
+
 testRegistryProvider(Alibaba, validConfig, {
     matchingUrls: [
         'registry.cn-hangzhou.aliyuncs.com',
         'registry.ap-southeast-1.aliyuncs.com',
         'my-ns.aliyuncs.com',
     ],
-    // `evilaliyuncs.com` must not be swallowed by the `.*` prefix.
     nonMatchingUrls: [
         'docker.io',
         'ghcr.io',
@@ -99,119 +347,4 @@ testRegistryProvider(Alibaba, validConfig, {
             password: 'aliyun-password',
         },
     },
-});
-
-describe('Alibaba Bearer authentication', () => {
-    const image = {
-        name: 'my-ns/my-app',
-        registry: { url: 'https://registry.cn-hangzhou.aliyuncs.com/v2' },
-    };
-    const challengeHeader =
-        'Bearer realm="https://dockerauth.cn-hangzhou.aliyuncs.com/auth",service="registry.aliyuncs.com:cn-hangzhou:26842"';
-
-    let provider;
-
-    beforeEach(async () => {
-        const { default: axios } = await import('axios');
-        axios.mockReset();
-        provider = new Alibaba();
-        await provider.register('registry', 'alibaba', 'test', {});
-    });
-
-    test('should exchange the ACR challenge for a Bearer token', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockRejectedValueOnce({
-            response: {
-                status: 401,
-                headers: { 'www-authenticate': challengeHeader },
-            },
-        });
-        axios.mockResolvedValueOnce({ data: { access_token: 'acr-token' } });
-        provider.getAuthCredentials = jest.fn().mockReturnValue(null);
-
-        const result = await provider.authenticate(image, { headers: {} });
-
-        // The image URL carries a `/v2` suffix; the probe must hit `/v2/` once.
-        expect(axios).toHaveBeenNthCalledWith(
-            1,
-            expect.objectContaining({
-                method: 'GET',
-                url: 'https://registry.cn-hangzhou.aliyuncs.com/v2/',
-                timeout: expect.any(Number),
-            }),
-        );
-        expect(axios).toHaveBeenNthCalledWith(
-            2,
-            expect.objectContaining({
-                method: 'GET',
-                url: 'https://dockerauth.cn-hangzhou.aliyuncs.com/auth?service=registry.aliyuncs.com%3Acn-hangzhou%3A26842&scope=repository%3Amy-ns%2Fmy-app%3Apull',
-            }),
-        );
-        expect(result.headers.Authorization).toBe('Bearer acr-token');
-    });
-
-    test('should send Basic credentials to the token endpoint for private repositories', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockRejectedValueOnce({
-            response: {
-                status: 401,
-                headers: { 'www-authenticate': challengeHeader },
-            },
-        });
-        axios.mockResolvedValueOnce({ data: { token: 'private-token' } });
-        provider.getAuthCredentials = jest
-            .fn()
-            .mockReturnValue('YmFzZTY0LWNyZWRz');
-
-        const result = await provider.authenticate(image, { headers: {} });
-
-        expect(axios).toHaveBeenNthCalledWith(
-            2,
-            expect.objectContaining({
-                headers: expect.objectContaining({
-                    Authorization: 'Basic YmFzZTY0LWNyZWRz',
-                }),
-            }),
-        );
-        expect(result.headers.Authorization).toBe('Bearer private-token');
-    });
-
-    test('should stay anonymous when the registry advertises no challenge', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockResolvedValueOnce({ status: 200 });
-        provider.getAuthCredentials = jest.fn().mockReturnValue(null);
-
-        const requestOptions = { headers: {} };
-        const result = await provider.authenticate(image, requestOptions);
-
-        expect(axios).toHaveBeenCalledTimes(1);
-        expect(result.headers.Authorization).toBeUndefined();
-    });
-
-    test('should fall back to Basic auth when the challenge cannot be read', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockRejectedValueOnce({ response: { status: 500 } });
-        provider.getAuthCredentials = jest
-            .fn()
-            .mockReturnValue('YmFzZTY0LWNyZWRz');
-
-        const result = await provider.authenticate(image, { headers: {} });
-
-        expect(result.headers.Authorization).toBe('Basic YmFzZTY0LWNyZWRz');
-    });
-
-    // Upstream 9.7.0 (fixes #1519): a pre-issued Bearer token supplied via
-    // `configuration.token` is used verbatim, without any challenge exchange.
-    test('should use a configured static Bearer token without credentials', async () => {
-        const { default: axios } = await import('axios');
-        provider.configuration = { token: 'pre-issued-bearer-token' };
-        provider.getAuthCredentials = jest.fn().mockReturnValue(undefined);
-
-        const result = await provider.authenticate(image, { headers: {} });
-
-        expect(axios).not.toHaveBeenCalled();
-        expect(result.headers.Authorization).toBe(
-            'Bearer pre-issued-bearer-token',
-        );
-    });
 });

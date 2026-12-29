@@ -1,8 +1,9 @@
 // @ts-nocheck
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import swaggerUi from 'swagger-ui-express';
-import YAML from 'yamljs';
+import yaml from 'yaml';
 import * as appRouter from './app';
 import * as containerRouter from './container';
 import * as watcherRouter from './watcher';
@@ -27,14 +28,18 @@ export function init() {
     const specPath = path.join(__dirname, 'openapi.yaml');
     let swaggerDocument;
     try {
-        swaggerDocument = YAML.load(specPath);
-    } catch (e) {
+        swaggerDocument = yaml.parse(fs.readFileSync(specPath, 'utf8'));
+    } catch {
         swaggerDocument = {};
     }
 
-    // Provide the OpenAPI spec for Docusaurus or download
+    // Provide the OpenAPI spec for Docusaurus, API clients, or download
     router.get('/openapi.yaml', (req, res) => {
         res.sendFile(specPath);
+    });
+
+    router.get('/openapi.json', (req, res) => {
+        res.json(swaggerDocument);
     });
 
     // Swagger UI
@@ -83,7 +88,7 @@ export function init() {
     router.use('/authentications', authenticationRouter.init());
 
     // All other API routes => 404
-    router.use('/*', (req, res) => res.sendStatus(404));
+    router.use((req, res) => res.sendStatus(404));
 
     return router;
 }

@@ -1,5 +1,5 @@
 // @ts-nocheck
-import axios from 'axios';
+import fs from 'fs';
 import cron from 'node-cron';
 import {
     Nomad,
@@ -13,17 +13,25 @@ import * as event from '../../../event';
 import * as storeContainer from '../../../store/container';
 import * as registry from '../../../registry';
 import { UnsupportedArtifactError } from '../../../registries/Registry';
+import { HttpError, httpGet } from '../../../http/client';
 
-jest.mock('axios');
+jest.mock('../../../http/client', () => {
+    const actual = jest.requireActual('../../../http/client');
+    return {
+        ...actual,
+        httpGet: jest.fn(),
+    };
+});
 jest.mock('node-cron', () => ({
     schedule: jest.fn().mockReturnValue({ stop: jest.fn() }),
+    validate: jest.requireActual('node-cron').validate,
 }));
 jest.mock('../../../event');
 jest.mock('../../../store/container');
 jest.mock('../../../registry');
 jest.mock('../../../prometheus/watcher');
 
-const mockedAxios = axios as jest.Mocked<typeof axios>;
+const mockedHttpGet = httpGet as jest.MockedFunction<typeof httpGet>;
 
 describe('Nomad Watcher - Pure Helpers', () => {
     test('isTaskToWatch should correctly evaluate watch metadata and defaults', () => {
@@ -227,23 +235,25 @@ describe('Nomad Watcher - Lifecycle & Client Init', () => {
         watcher.configuration = watcher.validateConfiguration({
             token: 'my-token',
         }) as any;
-        mockedAxios.create.mockReturnValue({
-            get: jest.fn(),
-            post: jest.fn(),
-        } as any);
+        mockedHttpGet.mockResolvedValue({
+            status: 200,
+            headers: new Headers(),
+            data: [],
+            url: 'http://localhost:4646/v1/jobs',
+        });
     });
 
-    test('init should create axios client with Nomad token and schedule cron', async () => {
+    test('init should create http apiClient with Nomad token and schedule cron', async () => {
         (storeContainer.getContainers as jest.Mock).mockReturnValue([]);
         await watcher.init();
 
-        expect(mockedAxios.create).toHaveBeenCalledWith(
-            expect.objectContaining({
-                baseURL: 'http://localhost:4646',
-                headers: { 'X-Nomad-Token': 'my-token' },
-                timeout: 10000,
-            }),
-        );
+        await watcher.apiClient.get('/v1/jobs');
+        expect(mockedHttpGet).toHaveBeenCalledWith('/v1/jobs', {
+            baseURL: 'http://localhost:4646',
+            headers: { 'X-Nomad-Token': 'my-token' },
+            tls: undefined,
+            timeout: 10000,
+        });
         expect(cron.schedule).toHaveBeenCalledWith(
             '0 * * * *',
             expect.any(Function),
@@ -1622,39 +1632,62 @@ describe('Nomad Watcher - Task Image Change Detection (fixes #1341)', () => {
         });
     });
 
-    test('initApiClient should configure apiClient and attach setupAxiosProxy', () => {
-        const dummyClient = {
-            interceptors: {
-                request: {
-                    use: jest.fn(),
+    test('initApiClient should configure apiClient with baseURL, headers, timeout and mTLS options', async () => {
+        mockedHttpGet.mockResolvedValue({
+            status: 200,
+            headers: new Headers(),
+            data: [],
+            url: 'https://nomad.example.com:4646/v1/nodes',
+        });
+
+        const readFileSpy = jest
+            .spyOn(fs, 'readFileSync')
+            .mockImplementation((filePath) =>
+                Buffer.from(`pem:${String(filePath)}`),
+            );
+
+        try {
+            const testWatcher = new Nomad();
+            testWatcher.name = 'nomad_tls_test';
+            testWatcher.type = 'nomad';
+            testWatcher.configuration = testWatcher.validateConfiguration({
+                url: 'https://nomad.example.com:4646/',
+                token: 'test-token',
+                cafile: '/etc/nomad/ca.pem',
+                certfile: '/etc/nomad/cert.pem',
+                keyfile: '/etc/nomad/key.pem',
+            }) as unknown as typeof testWatcher.configuration;
+            testWatcher.initApiClient();
+
+            await testWatcher.apiClient.get('/v1/nodes');
+
+            expect(mockedHttpGet).toHaveBeenCalledWith('/v1/nodes', {
+                baseURL: 'https://nomad.example.com:4646',
+                headers: { 'X-Nomad-Token': 'test-token' },
+                tls: {
+                    ca: Buffer.from('pem:/etc/nomad/ca.pem'),
+                    cert: Buffer.from('pem:/etc/nomad/cert.pem'),
+                    key: Buffer.from('pem:/etc/nomad/key.pem'),
+                    rejectUnauthorized: true,
                 },
-            },
-            defaults: {
-                baseURL: 'http://nomad.example.com:4646',
-                headers: { 'X-Nomad-Token': 'test-token' },
-            },
-        };
-        mockedAxios.create.mockReturnValue(
-            dummyClient as unknown as ReturnType<typeof axios.create>,
-        );
-
-        const testWatcher = new Nomad();
-        testWatcher.name = 'nomad_proxy_test';
-        testWatcher.type = 'nomad';
-        testWatcher.configuration = testWatcher.validateConfiguration({
-            url: 'http://nomad.example.com:4646',
-            token: 'test-token',
-        }) as unknown as typeof testWatcher.configuration;
-        testWatcher.initApiClient();
-
-        expect(mockedAxios.create).toHaveBeenCalledWith(
-            expect.objectContaining({
-                baseURL: 'http://nomad.example.com:4646',
-                headers: { 'X-Nomad-Token': 'test-token' },
                 timeout: 10000,
-            }),
-        );
-        expect(dummyClient.interceptors.request.use).toHaveBeenCalled();
+            });
+
+            const formattedHttpError = testWatcher['errorForRegistryLog'](
+                new HttpError({
+                    status: 401,
+                    statusText: 'Unauthorized',
+                    headers: new Headers(),
+                    data: { error: 'denied' },
+                    url: 'https://registry.example.com/v2/',
+                }),
+            );
+            expect(formattedHttpError).toBe(
+                'Registry request failed (HTTP 401)',
+            );
+        } finally {
+            readFileSpy.mockRestore();
+        }
     });
 
     describe('mapContainerToContainerReport (#1445)', () => {
@@ -1916,6 +1949,68 @@ describe('Nomad Watcher - Task Image Change Detection (fixes #1341)', () => {
                 watcher.mapContainerToContainerReport(containerWithResult);
             expect(report.container).toBe(storedUpdated);
             expect(report.changed).toBe(true);
+        });
+
+        test('validates delaystrategy/delaymaxcandidates and maps watch.delay.strategy meta (#1685)', async () => {
+            const schema = watcher.getConfigurationSchema();
+            expect(
+                schema.validate({
+                    delaystrategy: 'matured',
+                    delaymaxcandidates: 50,
+                }).error,
+            ).toBeUndefined();
+            expect(
+                schema.validate({ delaystrategy: 'invalid' }).error,
+            ).toBeDefined();
+
+            await watcher.register('watcher', 'nomad', 'test', {
+                url: 'http://localhost:4646',
+                delay: '7d',
+                delaystrategy: 'latest',
+            });
+            const job = {
+                ID: 'webapp',
+                Name: 'webapp',
+                Namespace: 'default',
+                Type: 'service',
+                Status: 'running',
+                Stop: false,
+                Meta: {},
+            };
+            const group = { Name: 'web', Meta: {} };
+            const task = {
+                Name: 'nginx',
+                Driver: 'docker',
+                Config: { image: 'nginx:1.27.0' },
+                Meta: {},
+            };
+            (storeContainer.getContainer as jest.Mock).mockReturnValue(
+                undefined,
+            );
+            const created = await watcher.mapNomadTaskToWudContainer({
+                job,
+                group,
+                task,
+                namespace: 'default',
+                imageName: 'nginx:1.27.0',
+                mergedMeta: { 'getwud.app/watch.delay.strategy': 'matured' },
+                architecture: 'amd64',
+            });
+            expect(created.delayStrategy).toBe('matured');
+
+            (storeContainer.getContainer as jest.Mock).mockReturnValue(created);
+            (storeContainer.updateContainer as jest.Mock).mockClear();
+            const updated = await watcher.mapNomadTaskToWudContainer({
+                job,
+                group,
+                task,
+                namespace: 'default',
+                imageName: 'nginx:1.27.0',
+                mergedMeta: {},
+                architecture: 'amd64',
+            });
+            expect(updated.delayStrategy).toBe('latest');
+            expect(storeContainer.updateContainer).toHaveBeenCalledTimes(1);
         });
     });
 });

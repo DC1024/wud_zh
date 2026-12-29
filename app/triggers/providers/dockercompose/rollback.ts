@@ -47,6 +47,25 @@ function serviceName(container: Container): string {
     return container.name || container.id;
 }
 
+function normalizeContainerName(name?: string): string | undefined {
+    const normalized = name?.replace(/^\//, '');
+    return normalized || undefined;
+}
+
+function recordRestartedProvider(
+    restartedProviders: Set<string>,
+    containerId?: string,
+    containerName?: string,
+): void {
+    if (containerId) {
+        restartedProviders.add(containerId);
+    }
+    const normalizedName = normalizeContainerName(containerName);
+    if (normalizedName) {
+        restartedProviders.add(normalizedName);
+    }
+}
+
 /**
  * Snapshot the current state of a service before it is swapped so the whole
  * project can be reverted later.
@@ -158,6 +177,42 @@ async function revertService(
 }
 
 /**
+ * Restart a service that was never swapped when the container whose network it
+ * shares (`NetworkMode: container:<id|name>`) was itself reverted or restarted:
+ * a running container stays in the network namespace of its provider's previous
+ * run, which no longer has any connectivity. Returns the restarted container
+ * id and name, or undefined when no restart was needed.
+ */
+async function restartNetworkDependent(
+    trigger: Dockercompose,
+    service: TransactionService,
+    restartedProviders: Set<string>,
+): Promise<{ id?: string; name?: string } | undefined> {
+    if (restartedProviders.size === 0) {
+        return undefined;
+    }
+    const { dockerApi } = trigger.getWatcher(service.container);
+    const current = await dockerApi.getContainer(service.container.name);
+    const spec = await current.inspect();
+    const networkMode = spec.HostConfig?.NetworkMode ?? '';
+    if (
+        !networkMode.startsWith('container:') ||
+        !restartedProviders.has(networkMode.slice('container:'.length)) ||
+        !(spec.State?.Running || service.wasRunning)
+    ) {
+        return undefined;
+    }
+    await current.restart();
+    trigger.log.info(
+        `Restarted service ${service.serviceKey} to join the network of its reverted provider`,
+    );
+    return {
+        id: spec.Id,
+        name: spec.Name || service.container.name,
+    };
+}
+
+/**
  * Remove the archive of a service after a successful commit.
  */
 async function removeArchive(
@@ -214,7 +269,8 @@ async function pruneService(
 /**
  * CLI-free project transaction (blueprint §2.4).
  *
- * Phase 0: implicit `.back` before any mutation (abort on write failure).
+ * Phase 0: pull every image, then implicit `.back`, before any mutation
+ *          (abort on pull or write failure).
  * Phase 1: swap every service, in dependency order, with a rename-first
  *          archive (no rollback gate yet; `service_healthy` dependencies of
  *          later services are awaited through `gateDependency`).
@@ -242,6 +298,21 @@ export async function performProjectTransaction(
             recreateOnly: options?.isRecreateOnly?.(container) === true,
         }),
     );
+
+    // PHASE 0 - pull every image first, so that a pull failure (rate limit,
+    // registry outage) cannot interrupt the swaps of a half-updated project.
+    try {
+        for (const service of services) {
+            if (!service.recreateOnly) {
+                await trigger.preload(service.container);
+            }
+        }
+    } catch (e: unknown) {
+        log.error(
+            `Unable to pull the images of ${composeFile} (${getErrorMessage(e)}); aborting before any container mutation`,
+        );
+        return false;
+    }
 
     // PHASE 0 - implicit backup before any mutation.
     try {
@@ -390,6 +461,10 @@ async function finalizeRevert(
     const log = trigger.log;
     const start = Date.now();
     let allReverted = true;
+    // Containers started again by this revert, in dependency order (tracked by
+    // both container ID and normalized container name), so that dependents of
+    // their network namespace can be restarted after them.
+    const restartedProviders = new Set<string>();
 
     for (const service of services) {
         if (service.s4PendingStart) {
@@ -417,6 +492,13 @@ async function finalizeRevert(
                 service.reverted = true;
                 service.restoredContainerId =
                     restoredId || restored.id || service.container.id;
+                if (service.wasRunning) {
+                    recordRestartedProvider(
+                        restartedProviders,
+                        service.restoredContainerId,
+                        service.container.name,
+                    );
+                }
                 try {
                     if (watcher?.reconcileContainer) {
                         await watcher.reconcileContainer(
@@ -440,14 +522,41 @@ async function finalizeRevert(
             continue;
         }
         // Services that were not yet swapped during an aborted swap phase
-        // require no container rollback as their original container is intact.
+        // require no container rollback as their original container is intact,
+        // but they lost their network if its provider was swapped and reverted.
         if (forcedError !== undefined && !service.archiveName) {
+            try {
+                const restarted = await restartNetworkDependent(
+                    trigger,
+                    service,
+                    restartedProviders,
+                );
+                if (restarted) {
+                    recordRestartedProvider(
+                        restartedProviders,
+                        restarted.id,
+                        restarted.name,
+                    );
+                }
+            } catch (e: unknown) {
+                allReverted = false;
+                log.error(
+                    `Failed to restart service ${service.container.name} after its network provider was reverted (${getErrorMessage(e)})`,
+                );
+            }
             continue;
         }
         const restored = await revertService(trigger, service);
         if (!restored) {
             allReverted = false;
         } else {
+            if (service.wasRunning) {
+                recordRestartedProvider(
+                    restartedProviders,
+                    service.restoredContainerId,
+                    service.container.name,
+                );
+            }
             try {
                 const watcher = trigger.getWatcher(service.container);
                 if (watcher?.reconcileContainer) {

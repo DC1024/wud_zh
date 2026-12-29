@@ -1,6 +1,6 @@
 import express from 'express';
 import request from 'supertest';
-import axios from 'axios';
+import { httpRequest, HttpError } from '../http/client';
 import * as registryApi from './registry';
 import * as registry from '../registry';
 import Registry from '../registries/Registry';
@@ -24,14 +24,12 @@ jest.mock('../store/hubMirror', () => ({
     setMirrors: jest.fn(),
 }));
 
-jest.mock('axios', () => {
-    const fn = jest.fn();
-    fn.mockResolvedValue({
-        status: 200,
-        headers: { 'www-authenticate': 'Bearer realm="https://x/v2/token"' },
-    });
-    return fn;
+jest.mock('../http/client', () => {
+    const actual = jest.requireActual('../http/client');
+    return { ...actual, httpRequest: jest.fn() };
 });
+
+const mockedHttpRequest = httpRequest as unknown as jest.Mock;
 
 jest.mock('dns', () => {
     const lookup = jest.fn(
@@ -107,12 +105,12 @@ describe('API Registry', () => {
 
         beforeEach(() => {
             jest.clearAllMocks();
-            (axios as any).mockReset();
-            (axios as any).mockResolvedValue({
+            mockedHttpRequest.mockReset();
+            mockedHttpRequest.mockResolvedValue({
                 status: 200,
-                headers: {
+                headers: new Headers({
                     'www-authenticate': 'Bearer realm="https://x/v2/token"',
-                },
+                }),
             });
             mirrorApp = express();
             mirrorApp.use(express.json());
@@ -186,7 +184,7 @@ describe('API Registry', () => {
             (hubMirrorStore.getMirrors as any).mockReturnValue([
                 'https://mirror-dead.example.com',
             ]);
-            (axios as any).mockRejectedValue(new Error('ECONNREFUSED'));
+            mockedHttpRequest.mockRejectedValue(new Error('ECONNREFUSED'));
             const res = await request(mirrorApp).get('/hub/mirrors');
             expect(res.status).toBe(200);
             expect(res.body.health[0].ok).toBe(false);
@@ -201,7 +199,7 @@ describe('API Registry', () => {
             expect(res.body.ok).toBe(false);
             expect(res.body.kind).toBe('invalid');
             expect(res.body.error).toMatch(/scheme/i);
-            expect(axios).not.toHaveBeenCalled();
+            expect(mockedHttpRequest).not.toHaveBeenCalled();
         });
 
         test('POST /hub/mirrors/test blocks private/internal targets by default', async () => {
@@ -215,7 +213,7 @@ describe('API Registry', () => {
             expect(res.body.ok).toBe(false);
             expect(res.body.kind).toBe('private');
             expect(res.body.status).toBe('BLOCKED');
-            expect(axios).not.toHaveBeenCalled();
+            expect(mockedHttpRequest).not.toHaveBeenCalled();
         });
 
         test('POST /hub/mirrors/test permits private target when ALLOW_PRIVATE is set', async () => {
@@ -247,6 +245,47 @@ describe('API Registry', () => {
                 .send({ url: 'https://mirror-unknown.example.com' });
             expect(res.status).toBe(200);
             expect(res.body.ok).toBe(true);
+        });
+
+        test('POST /hub/mirrors/test treats a 401 HttpError as a healthy Bearer mirror', async () => {
+            mockedHttpRequest.mockRejectedValue(
+                new HttpError({
+                    status: 401,
+                    statusText: 'Unauthorized',
+                    headers: new Headers({
+                        'www-authenticate': 'Bearer realm="https://x/v2/token"',
+                    }),
+                    data: undefined,
+                    url: 'https://mirror-d.example.com/v2/',
+                }),
+            );
+            const res = await request(mirrorApp)
+                .post('/hub/mirrors/test')
+                .send({ url: 'https://mirror-d.example.com' });
+            expect(res.status).toBe(200);
+            expect(res.body.ok).toBe(true);
+            expect(res.body.status).toBe(401);
+            expect(res.body.kind).toBe('bearer');
+        });
+
+        test('POST /hub/mirrors/test reports a redirect as unhealthy without following it', async () => {
+            mockedHttpRequest.mockResolvedValue({
+                status: 302,
+                headers: new Headers({ location: 'http://169.254.169.254/' }),
+            });
+            const res = await request(mirrorApp)
+                .post('/hub/mirrors/test')
+                .send({ url: 'https://mirror-redirect.example.com' });
+            expect(res.status).toBe(200);
+            expect(res.body.ok).toBe(false);
+            expect(res.body.kind).toBe('redirect');
+            expect(res.body.status).toBe(302);
+            expect(mockedHttpRequest).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    redirect: 'manual',
+                    url: 'https://mirror-redirect.example.com/v2/',
+                }),
+            );
         });
     });
 });

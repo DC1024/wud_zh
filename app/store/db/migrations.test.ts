@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { runMigrations, migrations } from './migrations';
 
 // These tests exercise real SQLite (in-memory), not mocks: the whole point of
@@ -6,8 +6,8 @@ import { runMigrations, migrations } from './migrations';
 // not prove anything.
 
 function freshDb() {
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON');
     return db;
 }
 
@@ -30,19 +30,57 @@ function legacyForkDb() {
     return db;
 }
 
-function migrationRows(db: Database.Database) {
+function migrationRows(db: DatabaseSync) {
     return db
         .prepare('SELECT id, name FROM __wud_migrations ORDER BY id')
         .all() as { id: number; name: string }[];
 }
 
-function tableNames(db: Database.Database) {
+function tableNames(db: DatabaseSync) {
     return (
         db
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .all() as { name: string }[]
     ).map((r) => r.name);
 }
+
+describe('SQLite DDL migrations', () => {
+    test('applies all migrations cleanly including 0013_image_and_result_revision and is idempotent', () => {
+        const sqlite = freshDb();
+        try {
+            runMigrations(sqlite);
+
+            const applied = sqlite
+                .prepare('SELECT id, name FROM __wud_migrations ORDER BY id')
+                .all() as { id: number; name: string }[];
+            expect(applied.length).toBe(migrations.length);
+            // Upstream ids run 0..13; the fork migration is parked after them at 9005.
+            expect(applied[applied.length - 1]).toEqual({
+                id: 9005,
+                name: '9005_watched_containers',
+            });
+            expect(applied[applied.length - 2]).toEqual({
+                id: 13,
+                name: '0013_image_and_result_revision',
+            });
+
+            const imageCols = sqlite
+                .prepare('PRAGMA table_info(container_images)')
+                .all() as { name: string }[];
+            expect(imageCols.map((c) => c.name)).toContain('revision');
+
+            const historyCols = sqlite
+                .prepare('PRAGMA table_info(container_results_history)')
+                .all() as { name: string }[];
+            expect(historyCols.map((c) => c.name)).toContain('revision');
+
+            // Re-running migrations should be a safe no-op
+            expect(() => runMigrations(sqlite)).not.toThrow();
+        } finally {
+            sqlite.close();
+        }
+    });
+});
 
 describe('runMigrations', () => {
     test('creates every declared table on a fresh database', () => {

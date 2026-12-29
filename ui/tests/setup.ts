@@ -3,6 +3,32 @@ import { createVuetify } from 'vuetify';
 import i18n from '@/i18n';
 import en from '@/i18n/en';
 
+// JSDOM's built-in matchMedia does not react to window.innerWidth changes.
+// Vuetify 4's useDisplay/useBreakpoints evaluates `(min-width: Xpx)` via
+// window.matchMedia, so keep matchMedia synchronized with window.innerWidth.
+if (typeof window !== 'undefined') {
+  window.matchMedia = ((query: string): MediaQueryList => {
+    const minWidthMatch = query.match(/\(min-width:\s*(\d+(?:\.\d+)?)px\)/);
+    const maxWidthMatch = query.match(/\(max-width:\s*(\d+(?:\.\d+)?)px\)/);
+    let matches = false;
+    if (minWidthMatch) {
+      matches = window.innerWidth >= Number(minWidthMatch[1]);
+    } else if (maxWidthMatch) {
+      matches = window.innerWidth <= Number(maxWidthMatch[1]);
+    }
+    return {
+      matches,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    };
+  }) as typeof window.matchMedia;
+}
+
 // Create a Vuetify instance for testing
 const vuetify = createVuetify({
   theme: {
@@ -12,15 +38,15 @@ const vuetify = createVuetify({
 
 // Mock global properties
 const mockEventBus = {
-  emit: jest.fn(),
-  on: jest.fn(),
-  off: jest.fn()
+  emit: vi.fn(),
+  on: vi.fn(),
+  off: vi.fn()
 };
 
 const mockFilters = {
-  date: jest.fn((date) => new Date(date).toLocaleDateString()),
-  dateTime: jest.fn((date) => new Date(date).toLocaleString()),
-  short: jest.fn((str, length) => str?.substring(0, length) + '...')
+  date: vi.fn((date) => new Date(date).toLocaleDateString()),
+  dateTime: vi.fn((date) => new Date(date).toLocaleString()),
+  short: vi.fn((str, length) => str?.substring(0, length) + '...')
 };
 
 // Minimal vue-i18n stand-in: components resolve their labels through $t() from
@@ -48,11 +74,11 @@ function translate(key: string, params?: Record<string, unknown>): string {
 
 // Mock router
 const mockRouter = {
-  push: jest.fn(),
-  replace: jest.fn(),
-  go: jest.fn(),
-  back: jest.fn(),
-  forward: jest.fn()
+  push: vi.fn(),
+  replace: vi.fn(),
+  go: vi.fn(),
+  back: vi.fn(),
+  forward: vi.fn()
 };
 
 // Global test configuration
@@ -98,12 +124,14 @@ config.global.mocks = {
 };
 
 // Mock fetch globally
-global.fetch = jest.fn();
-(global.fetch as any).mockResolvedValue = jest.fn();
-(global.fetch as any).mockResolvedValueOnce = jest.fn();
-(global.fetch as any).mockRejectedValue = jest.fn();
-(global.fetch as any).mockRejectedValueOnce = jest.fn();
-(global.fetch as any).mockClear = jest.fn();
+global.fetch = vi.fn(() =>
+  Promise.resolve({
+    ok: false,
+    status: 404,
+    json: async () => [],
+    text: async () => '',
+  } as Response),
+);
 
 
 // Mock Vuetify components with templates
@@ -223,11 +251,11 @@ config.global.provide = {
     params: {}
   },
   'Symbol(router)': {
-    push: jest.fn(),
-    replace: jest.fn(),
-    go: jest.fn(),
-    back: jest.fn(),
-    forward: jest.fn()
+    push: vi.fn(),
+    replace: vi.fn(),
+    go: vi.fn(),
+    back: vi.fn(),
+    forward: vi.fn()
   }
 };
 // Mock EventSource for JSDOM

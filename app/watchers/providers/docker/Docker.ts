@@ -1,11 +1,10 @@
 import fs from 'fs';
 import Dockerode from 'dockerode';
-import Joi from 'joi';
-import JoiCronExpression from 'joi-cron-expression';
-const joi = JoiCronExpression(Joi);
 import cron from 'node-cron';
-import parse from 'parse-docker-image-name';
-import debounce from 'just-debounce';
+import { isHttpError } from '../../../http/client';
+import parse from '../../../model/imageRef';
+import debounce from '../../debounce';
+import { cronExpressionSchema } from '../../cron';
 import { parse as parseSemver, transform as transformTag } from '../../../tag';
 import * as event from '../../../event';
 import {
@@ -30,6 +29,7 @@ import {
     wudWatchDelayMinor,
     wudWatchDelayMajor,
     wudWatchDelayFrom,
+    wudWatchDelayStrategy,
 } from './label';
 import {
     getLookupContainer,
@@ -58,6 +58,7 @@ import * as storeContainer from '../../../store/container';
 import * as storeWatchPreference from '../../../store/watchPreference';
 import {
     getImageVersion,
+    tagSemverSource,
     wudVersionSource,
 } from '../../../model/versionSource';
 import { isOneshot } from '../../../runtime/mode';
@@ -67,6 +68,8 @@ import {
     Container,
     resolveContainerMetadata,
     hasTransitionedOutOfCooldown,
+    OCI_REVISION_LABEL,
+    sanitizeOciRevision,
 } from '../../../model/container';
 import * as registry from '../../../registry';
 import {
@@ -75,8 +78,7 @@ import {
     isRegistryRegistered,
 } from '../../../registries/registryProvider';
 import Registry, {
-    resolveCandidateTag,
-    resolveUpdateCandidatesByKind,
+    RegistryManifest,
     isNonContainerArtifactError,
 } from '../../../registries/Registry';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
@@ -85,7 +87,8 @@ import Watcher, {
     ContainerReport,
     createDelayConfigurationSchema,
 } from '../../Watcher';
-import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveCandidateUpdate } from '../../candidateResolution';
+import { prepareVersionSource, resolveDigestConfig } from '../../imageConfig';
 import { resolveLocalManifestDigest } from '../../localManifestDigest';
 import { ComponentConfiguration } from '../../../registry/Component';
 import { Logger } from 'pino';
@@ -123,6 +126,13 @@ function imageVersion(
     return typeof raw === 'string' ? raw.trim() || undefined : undefined;
 }
 
+function imageRevision(image: Dockerode.ImageInspectInfo): string | undefined {
+    const raw =
+        image.Config?.Labels?.[OCI_REVISION_LABEL] ||
+        image.ContainerConfig?.Labels?.[OCI_REVISION_LABEL];
+    return sanitizeOciRevision(raw);
+}
+
 export interface DockerWatcherConfiguration extends ComponentConfiguration {
     socket: string;
     host?: string;
@@ -145,6 +155,8 @@ export interface DockerWatcherConfiguration extends ComponentConfiguration {
     delayminor?: string;
     delaymajor?: string;
     delayfrom?: string;
+    delaystrategy?: string;
+    delaymaxcandidates?: number;
     exclude?: string;
     include?: string;
 }
@@ -201,9 +213,10 @@ export function formatErrorMessage(e: any): string {
             ? `(${e.statusCode}) ${e.reason.trim()}`
             : e.reason.trim();
     }
-    // Axios / HTTP response errors with registry body
-    if (e.response?.data) {
-        const data = e.response.data;
+    // HTTP response errors with registry body
+    const responseData = isHttpError(e) ? e.data : e.response?.data;
+    if (responseData) {
+        const data = responseData;
         if (typeof data === 'string' && data.trim() !== '') {
             return e.message ? `${e.message}: ${data.trim()}` : data.trim();
         }
@@ -738,6 +751,7 @@ export class Docker extends Watcher {
                 delayMinor: labels[wudWatchDelayMinor],
                 delayMajor: labels[wudWatchDelayMajor],
                 delayFrom: labels[wudWatchDelayFrom],
+                delayStrategy: labels[wudWatchDelayStrategy],
             },
             this.configuration,
         );
@@ -746,6 +760,7 @@ export class Docker extends Watcher {
         container.delayMinor = delays.delayMinor;
         container.delayMajor = delays.delayMajor;
         container.delayFrom = delays.delayFrom;
+        container.delayStrategy = delays.delayStrategy;
         if (container.result) {
             delete container.result.changelogUrl;
         }
@@ -875,14 +890,14 @@ export class Docker extends Watcher {
                 })
                 .min(1),
         );
-        return joi.object().keys({
+        return this.joi.object().keys({
             socket: this.joi.string().default('/var/run/docker.sock'),
             host: this.joi.string(),
             port: this.joi.number().port().default(2375),
             cafile: this.joi.string(),
             certfile: this.joi.string(),
             keyfile: this.joi.string(),
-            cron: joi.string().cron().default('0 * * * *'),
+            cron: cronExpressionSchema().default('0 * * * *'),
             jitter: this.joi.number().integer().min(0).default(60000),
             watchbydefault: this.joi.boolean().default(true),
             watchall: this.joi.boolean().default(false),
@@ -1688,6 +1703,7 @@ export class Docker extends Watcher {
                 delayMinor: sanitizedLabels[wudWatchDelayMinor],
                 delayMajor: sanitizedLabels[wudWatchDelayMajor],
                 delayFrom: sanitizedLabels[wudWatchDelayFrom],
+                delayStrategy: sanitizedLabels[wudWatchDelayStrategy],
             },
             this.configuration,
         );
@@ -1696,6 +1712,7 @@ export class Docker extends Watcher {
         containerFound.delayMinor = delays.delayMinor;
         containerFound.delayMajor = delays.delayMajor;
         containerFound.delayFrom = delays.delayFrom;
+        containerFound.delayStrategy = delays.delayStrategy;
         containerFound.changelogUrl = undefined;
         containerFound.upstreamUrl = undefined;
         containerFound.documentationUrl = undefined;
@@ -2637,8 +2654,8 @@ export class Docker extends Watcher {
         // (locally built derivative); otherwise the container's own image.
         const lookupContainer = getLookupContainer(container);
         const lookupImage = lookupContainer.image;
-        const selectVersion =
-            container.labels?.[wudVersionSource] !== undefined;
+        const source = prepareVersionSource(container);
+        const selectVersion = source !== undefined;
         const registryProvider = getRegistry(lookupImage.registry.name);
         // "No update" means the lookup baseline tag (the upstream tag when one
         // is tracked), so that it compares equal to the local baseline.
@@ -2707,16 +2724,18 @@ export class Docker extends Watcher {
             );
 
             let candidateTag: string | undefined;
-            let candidateRemoteDigest: any;
+            let candidateRemoteDigest: RegistryManifest | undefined;
             if (tagsCandidates.length > 0) {
                 try {
-                    const resolution = await resolveCandidateTag(
+                    const resolution = await resolveCandidateUpdate({
                         registryProvider,
-                        lookupImage,
+                        container: lookupContainer,
                         tagsCandidates,
+                        result,
                         logContainer,
                         selectVersion,
-                    );
+                        maxCandidates: this.configuration.delaymaxcandidates,
+                    });
                     candidateTag = resolution.tag;
                     candidateRemoteDigest = resolution.remoteDigest;
                 } catch (e: any) {
@@ -2728,7 +2747,7 @@ export class Docker extends Watcher {
                         logContainer &&
                         typeof logContainer.debug === 'function'
                     ) {
-                        logContainer.debug(e);
+                        logContainer.debug(this.errorForRegistryLog(e));
                     }
                     if (!watchDigest) {
                         throw new Error(
@@ -2737,39 +2756,6 @@ export class Docker extends Watcher {
                         );
                     }
                 }
-            }
-
-            // Keep the best candidate per semver kind (major / minor / patch)
-            if (candidateTag && container.image.tag.semver) {
-                const candidatesByKind = await resolveUpdateCandidatesByKind(
-                    registryProvider,
-                    lookupContainer,
-                    tagsCandidates,
-                    candidateTag,
-                    logContainer,
-                );
-                if (Object.keys(candidatesByKind).length > 0) {
-                    result.candidates = candidatesByKind;
-                }
-            }
-
-            if (candidateTag) {
-                result.tag = candidateTag;
-                if (candidateRemoteDigest?.digest) {
-                    result.digest = candidateRemoteDigest.digest;
-                    result.created = candidateRemoteDigest.created;
-                    if (candidateRemoteDigest.indexDigest) {
-                        result.indexDigest = candidateRemoteDigest.indexDigest;
-                    }
-                }
-                await resolveCandidateConfig({
-                    registryProvider,
-                    container: lookupContainer,
-                    candidateTag,
-                    candidateRemoteDigest,
-                    result,
-                    logContainer,
-                });
             }
 
             // Must watch digest? => Find local/remote digests on registry
@@ -2793,6 +2779,7 @@ export class Docker extends Watcher {
                                 imageToGetDigestFrom,
                                 undefined,
                                 selectVersion,
+                                { compareInstalled: !candidateTag },
                             );
                     } catch (e: any) {
                         if (isNonContainerArtifactError(e)) {
@@ -2809,7 +2796,7 @@ export class Docker extends Watcher {
                             logContainer &&
                             typeof logContainer.debug === 'function'
                         ) {
-                            logContainer.debug(e);
+                            logContainer.debug(this.errorForRegistryLog(e));
                         }
                         throw new Error(
                             `Failed to fetch remote image manifest (${errorDetail})`,
@@ -2826,6 +2813,7 @@ export class Docker extends Watcher {
                     }
                 }
 
+                let installedDigest: RegistryManifest | undefined;
                 if (remoteDigest?.version !== 1) {
                     const localResolution = await resolveLocalManifestDigest(
                         registryProvider,
@@ -2835,9 +2823,22 @@ export class Docker extends Watcher {
                         result,
                         candidateTag,
                         logContainer,
+                        source === tagSemverSource,
                     );
                     if (!localResolution.resolved) {
                         return result;
+                    }
+                    if (source === tagSemverSource) {
+                        const installed = localResolution.installedDigest;
+                        const config = installed?.versionTarget?.config;
+                        const id = container.image.id;
+                        if (
+                            isImmutableSha256Ref(id) &&
+                            (!config ||
+                                config.digest === id ||
+                                installed.digest === id)
+                        )
+                            installedDigest = installed;
                     }
                 } else {
                     // Legacy v1 image => take Image digest as reference for comparison.
@@ -2881,6 +2882,7 @@ export class Docker extends Watcher {
                     container,
                     imageToGetDigestFrom,
                     remoteDigest,
+                    installedDigest,
                     result,
                     logContainer,
                 });
@@ -2978,19 +2980,26 @@ export class Docker extends Watcher {
             containerLabels[dockerComposeProject] ||
             containerLabels['com.docker.compose.project'] ||
             undefined;
-        const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
-            this.resolveContainerDelays(
-                {
-                    delay:
-                        containerLabels[wudWatchDelay] ||
-                        containerLabels[wudTagDelay],
-                    delayPatch: containerLabels[wudWatchDelayPatch],
-                    delayMinor: containerLabels[wudWatchDelayMinor],
-                    delayMajor: containerLabels[wudWatchDelayMajor],
-                    delayFrom: containerLabels[wudWatchDelayFrom],
-                },
-                this.configuration,
-            );
+        const {
+            delay,
+            delayPatch,
+            delayMinor,
+            delayMajor,
+            delayFrom,
+            delayStrategy,
+        } = this.resolveContainerDelays(
+            {
+                delay:
+                    containerLabels[wudWatchDelay] ||
+                    containerLabels[wudTagDelay],
+                delayPatch: containerLabels[wudWatchDelayPatch],
+                delayMinor: containerLabels[wudWatchDelayMinor],
+                delayMajor: containerLabels[wudWatchDelayMajor],
+                delayFrom: containerLabels[wudWatchDelayFrom],
+                delayStrategy: containerLabels[wudWatchDelayStrategy],
+            },
+            this.configuration,
+        );
 
         // Is container already in store? just return it :)
         // One-shot mode: never read from the store (not initialized).
@@ -3149,6 +3158,10 @@ export class Docker extends Watcher {
                 }
                 if (containerInStore.delayFrom !== delayFrom) {
                     containerInStore.delayFrom = delayFrom;
+                    isUpdated = true;
+                }
+                if (containerInStore.delayStrategy !== delayStrategy) {
+                    containerInStore.delayStrategy = delayStrategy;
                     isUpdated = true;
                 }
                 const currentContainerName = this.getContainerName(container);
@@ -3405,6 +3418,10 @@ export class Docker extends Watcher {
                     containerInStore.delayFrom = delayFrom;
                     isUpdated = true;
                 }
+                if (containerInStore.delayStrategy !== delayStrategy) {
+                    containerInStore.delayStrategy = delayStrategy;
+                    isUpdated = true;
+                }
 
                 const registryProvider = findRegistryProvider(
                     containerInStore.image?.registry?.url,
@@ -3495,6 +3512,7 @@ export class Docker extends Watcher {
         const created = image.Created;
         const imageId = image.Id;
         const version = imageVersion(image, imageRefToInspect, source);
+        const revision = imageRevision(image);
 
         // Parse image to get registry, organization...
         let imageNameToParse = container.Config?.Image || container.Image;
@@ -3657,6 +3675,7 @@ export class Docker extends Watcher {
             delayMinor,
             delayMajor,
             delayFrom,
+            delayStrategy,
             ...resolveContainerTagFilters(
                 configuredFilters,
                 containerLabels,
@@ -3692,6 +3711,7 @@ export class Docker extends Watcher {
                 variant,
                 created,
                 version,
+                revision,
                 upstream,
             },
             labels: containerLabels,

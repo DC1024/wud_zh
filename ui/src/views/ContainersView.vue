@@ -69,7 +69,7 @@
               s: selectedStacks.length > 1 ? 's' : '',
             })
           }}
-          <span class="ml-1 text-caption">(+{{ stackCompletionCandidates.length }})</span>
+          <span class="ml-1 text-body-small">(+{{ stackCompletionCandidates.length }})</span>
         </v-btn>
         <v-spacer />
         <v-btn
@@ -117,14 +117,14 @@
 
                 <v-icon size="small" color="primary" class="mr-1.5 opacity-80">mdi-tag-outline</v-icon>
 
-                <span class="group-label-name text-caption font-weight-bold text-uppercase">
+                <span class="group-label-name text-body-small font-weight-bold text-uppercase">
                   {{ groupByLabel }}
                 </span>
 
                 <span class="mx-2 text-disabled font-weight-light">/</span>
 
                 <span
-                  class="group-label-value font-weight-bold text-body-2"
+                  class="group-label-value font-weight-bold text-body-medium"
                   :class="item.value === '(empty)' ? 'text-disabled font-italic' : ''"
                 >
                   {{ item.value }}
@@ -176,7 +176,7 @@
                 <v-icon start size="small">mdi-layers-outline</v-icon>
                 {{ item.raw ? item.raw.stack : item.stack }}
               </v-chip>
-              <span v-else class="text-disabled text-caption">-</span>
+              <span v-else class="text-disabled text-body-small">-</span>
             </template>
 
             <template #[`item.displayName`]="{ item }">
@@ -244,13 +244,13 @@
                   <template v-slot:activator="{ props }">
                     <span
                       v-bind="props"
-                      class="text-caption text-medium-emphasis text-truncate version-subtext mt-0.5"
+                      class="text-body-small text-medium-emphasis text-truncate version-subtext mt-0.5"
                       data-testid="current-version-subtext"
                     >
                       {{ getCurrentVersion(item.raw || item).secondary }}
                     </span>
                   </template>
-                  <span class="text-caption">{{ $t('containers.versionWithValue', { version: getCurrentVersion(item.raw || item).secondary }) }}</span>
+                  <span class="text-body-small">{{ $t('containers.versionWithValue', { version: getCurrentVersion(item.raw || item).secondary }) }}</span>
                 </v-tooltip>
               </div>
             </template>
@@ -274,7 +274,7 @@
                           {{ getFormattedNewVersion(item.raw || item).primary }}
                         </v-chip>
                       </template>
-                      <span class="text-caption">{{ getNewVersionTooltip(item.raw || item) }}</span>
+                      <span class="text-body-small">{{ getNewVersionTooltip(item.raw || item) }}</span>
                     </v-tooltip>
                     <v-tooltip
                       bottom
@@ -294,7 +294,7 @@
                           {{ candidate.tag }}
                         </v-chip>
                       </template>
-                      <span class="text-caption">{{ $t('containers.candidateUpdateHint', { kind: candidate.kind }) }}</span>
+                      <span class="text-body-small">{{ $t('containers.candidateUpdateHint', { kind: candidate.kind }) }}</span>
                     </v-tooltip>
                     <v-tooltip bottom v-if="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))">
                       <template v-slot:activator="{ props }">
@@ -320,13 +320,13 @@
                       <span
                         v-bind="props"
                         @click.stop="copyToClipboard('copy.containerNewVersion', getFormattedNewVersion(item.raw || item).copyValue)"
-                        class="text-caption text-medium-emphasis text-truncate version-subtext mt-0.5 cursor-pointer"
+                        class="text-body-small text-medium-emphasis text-truncate version-subtext mt-0.5 cursor-pointer"
                         data-testid="update-version-subtext"
                       >
                         {{ getFormattedNewVersion(item.raw || item).secondary }}
                       </span>
                     </template>
-                    <span class="text-caption">{{ getFormattedNewVersion(item.raw || item).fullDigest || getFormattedNewVersion(item.raw || item).secondary }}</span>
+                    <span class="text-body-small">{{ getFormattedNewVersion(item.raw || item).fullDigest || getFormattedNewVersion(item.raw || item).secondary }}</span>
                   </v-tooltip>
                 </div>
               </template>
@@ -370,7 +370,7 @@
                   </span>
                 </v-tooltip>
               </template>
-              <span v-else class="text-grey text-caption">{{ $t('containers.upToDate') }}</span>
+              <span v-else class="text-medium-emphasis text-body-small">{{ $t('containers.upToDate') }}</span>
             </template>
 
             <template #[`item.actions`]="{ item }">
@@ -484,10 +484,10 @@
             </template>
 
             <template v-slot:no-data>
-              <div class="pa-8 text-center text-grey">
+              <div class="pa-8 text-center text-medium-emphasis">
                 <v-icon size="64" class="mb-4 opacity-50">mdi-docker</v-icon>
-                <div class="text-h6">{{ $t('containers.noContainers') }}</div>
-                <div class="text-body-2">{{ $t('containers.tryFilters') }}</div>
+                <div class="text-title-large">{{ $t('containers.noContainers') }}</div>
+                <div class="text-body-medium">{{ $t('containers.tryFilters') }}</div>
               </div>
             </template>
           </v-data-table>
@@ -504,10 +504,10 @@
           >
             <v-icon size="20" class="text-medium-emphasis">mdi-eye-off-outline</v-icon>
             <div class="flex-grow-1" style="min-width: 220px">
-              <div class="text-body-2 font-weight-medium text-medium-emphasis">
+              <div class="text-body-medium font-weight-medium text-medium-emphasis">
                 {{ $t('containers.knownUnwatched') }}
               </div>
-              <div class="text-caption text-disabled">
+              <div class="text-body-small text-disabled">
                 {{ $t('containers.knownUnwatchedHint') }}
               </div>
             </div>
@@ -548,7 +548,7 @@
               >
                 <v-icon size="18" class="text-disabled">mdi-docker</v-icon>
                 <span class="font-weight-medium text-medium-emphasis">{{ container.name }}</span>
-                <span class="text-caption text-disabled font-monospace">{{ container.image }}</span>
+                <span class="text-body-small text-disabled font-monospace">{{ container.image }}</span>
                 <v-chip v-if="container.stack" label size="x-small" variant="tonal" color="secondary">
                   {{ container.stack }}
                 </v-chip>
@@ -584,7 +584,7 @@
       :width="detailDrawerWidth"
       :class="{ 'compact-detail-drawer': compact }"
       class="border-s"
-      elevation="16"
+      elevation="5"
     >
       <template v-if="selectedContainer">
         <div class="detail-shell d-flex flex-column h-100">
@@ -643,10 +643,10 @@
                 :class="{ 'mr-3': !compact }"
               />
               <div class="detail-wording" :class="{ 'text-truncate': !compact }">
-                <div class="text-subtitle-1 font-weight-bold" :class="{ 'text-truncate': !compact }">
+                <div class="text-title-medium font-weight-bold" :class="{ 'text-truncate': !compact }">
                   {{ selectedContainer.displayName || selectedContainer.name }}
                 </div>
-                <div class="text-caption text-grey" :class="{ 'text-truncate': !compact }">
+                <div class="text-body-small text-medium-emphasis" :class="{ 'text-truncate': !compact }">
                   {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
                   <template v-if="selectedContainer.stack">
                     &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
@@ -781,12 +781,12 @@
         <v-toolbar color="error" flat>
           <v-toolbar-title class="text-white">{{ $t('containers.deleteTitle') }}</v-toolbar-title>
         </v-toolbar>
-        <v-card-text class="pt-6 pb-6 text-body-1">
+        <v-card-text class="pt-6 pb-6 text-body-large">
           {{ $t('containers.deleteConfirmPrefix') }}
           <span class="font-weight-bold text-error">{{ containerToDelete?.name }}</span>
           {{ $t('containers.deleteConfirmSuffix') }}
           <br />
-          <span class="text-caption text-grey font-italic">{{ $t('containers.deleteNote') }}</span>
+          <span class="text-body-small text-medium-emphasis font-italic">{{ $t('containers.deleteNote') }}</span>
         </v-card-text>
         <v-card-actions class="justify-center pb-6">
           <v-btn variant="outlined" @click="dialogDelete = false" class="px-6">{{ $t('containers.cancel') }}</v-btn>
@@ -804,7 +804,7 @@
             {{ $t('containers.snoozeTitle') }}
           </v-toolbar-title>
         </v-toolbar>
-        <v-card-text class="pt-4 pb-2 text-body-1">
+        <v-card-text class="pt-4 pb-2 text-body-large">
           <div>
             {{ $t('containers.snoozeFor') }}
             <span class="font-weight-bold">{{ containerToSnooze?.displayName || containerToSnooze?.name }}</span>:
@@ -1798,7 +1798,7 @@ export default defineComponent({
 
 /* Keep the line boxes in the same flow as the floated actions so they can
    use the full width once they clear the buttons. */
-.compact-detail-drawer .detail-wording .text-subtitle-1 {
+.compact-detail-drawer .detail-wording .text-title-medium {
   line-height: 32px;
 }
 

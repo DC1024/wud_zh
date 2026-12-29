@@ -41,18 +41,18 @@ export function createVuetify() {
       }
     },
     theme: {
-      defaultTheme: "light",
+      defaultTheme: "system",
       themes: {
         light: {
           dark: false,
           colors: {
             primary: "#2563eb", // Royal Blue
-            secondary: "#3b82f6", // Vibrant Blue
-            accent: "#0284c7", // Cyan / Sky Accent (doc match)
-            info: "#0284c7",
-            error: "#ef4444", // Coral Red
-            success: "#10b981", // Emerald
-            warning: "#f59e0b", // Amber
+            secondary: "#1d4ed8", // Blue 700
+            accent: "#0369a1", // Sky 700
+            info: "#0369a1",
+            error: "#dc2626", // Red 600
+            success: "#047857", // Emerald 700
+            warning: "#b45309", // Amber 700
             background: "#f8fafc",
             surface: "#ffffff",
           },

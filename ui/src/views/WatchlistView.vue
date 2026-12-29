@@ -8,8 +8,8 @@
         </v-avatar>
 
         <div class="flex-grow-1" style="min-width: 240px">
-          <div class="text-h6 font-weight-bold">{{ $t('watchlist.title') }}</div>
-          <div class="text-body-2 text-medium-emphasis">{{ $t('watchlist.subtitle') }}</div>
+          <div class="text-title-large font-weight-bold">{{ $t('watchlist.title') }}</div>
+          <div class="text-body-medium text-medium-emphasis">{{ $t('watchlist.subtitle') }}</div>
         </div>
 
         <div class="d-flex align-center ga-2">
@@ -71,7 +71,7 @@
 
         <v-spacer />
 
-        <span class="text-caption text-medium-emphasis">
+        <span class="text-body-small text-medium-emphasis">
           {{ $t('watchlist.count', { n: filteredContainers.length }) }}
         </span>
       </div>
@@ -83,7 +83,7 @@
         <v-icon size="22">mdi-progress-clock</v-icon>
         <div class="flex-grow-1">
           <div class="font-weight-medium">{{ $t('watchlist.pending', { n: pendingChanges }) }}</div>
-          <div class="text-caption">{{ $t('watchlist.pendingHint') }}</div>
+          <div class="text-body-small">{{ $t('watchlist.pendingHint') }}</div>
         </div>
         <v-btn
           color="primary"
@@ -129,8 +129,8 @@
           <div class="font-weight-medium">
             {{ $t('watchlist.orphanTitle', { n: orphanCount }) }}
           </div>
-          <div class="text-caption">{{ $t('watchlist.orphanHint') }}</div>
-          <div v-if="orphanSkippedWatchers.length > 0" class="text-caption mt-1">
+          <div class="text-body-small">{{ $t('watchlist.orphanHint') }}</div>
+          <div v-if="orphanSkippedWatchers.length > 0" class="text-body-small mt-1">
             {{
               $t('watchlist.orphanSkippedWatchers', {
                 list: orphanSkippedWatchers.join(', '),
@@ -230,13 +230,13 @@
             <v-icon size="18" color="primary" class="mr-2 opacity-80">mdi-docker</v-icon>
             <div class="d-flex flex-column">
               <span class="font-weight-medium">{{ row(item).name }}</span>
-              <span class="text-caption text-disabled font-monospace">{{ shortId(row(item).id) }}</span>
+              <span class="text-body-small text-disabled font-monospace">{{ shortId(row(item).id) }}</span>
             </div>
           </div>
         </template>
 
         <template #[`item.image`]="{ item }">
-          <span class="text-body-2 font-monospace">{{ row(item).image }}</span>
+          <span class="text-body-medium font-monospace">{{ row(item).image }}</span>
         </template>
 
         <template #[`item.stack`]="{ item }">
@@ -251,7 +251,7 @@
             <v-icon start size="small">mdi-layers-outline</v-icon>
             {{ row(item).stack }}
           </v-chip>
-          <span v-else class="text-disabled text-caption">-</span>
+          <span v-else class="text-disabled text-body-small">-</span>
         </template>
 
         <template #[`item.watcher`]="{ item }">
@@ -327,8 +327,8 @@
         <template #no-data>
           <div class="py-8 text-center">
             <v-icon size="42" class="text-disabled mb-2">mdi-tray-remove</v-icon>
-            <div class="text-h6">{{ $t('watchlist.empty') }}</div>
-            <div class="text-body-2 text-medium-emphasis">
+            <div class="text-title-large">{{ $t('watchlist.empty') }}</div>
+            <div class="text-body-medium text-medium-emphasis">
               {{ $t('watchlist.emptyTryFilters') }}
             </div>
           </div>

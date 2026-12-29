@@ -1,29 +1,58 @@
-import axios, { AxiosRequestConfig, Method, AxiosResponse } from 'axios';
+import { isArrayBuffer } from 'node:util/types';
+import {
+    HttpMethod,
+    HttpRequestOptions,
+    HttpResponse,
+    httpRequest,
+    isHttpError,
+    maskProxy,
+} from '../http/client';
 import log from '../log';
 import Component, { ComponentConfiguration } from '../registry/Component';
 import { getSummaryTags } from '../prometheus/registry';
-import { Container, ContainerImage } from '../model/container';
+import {
+    Container,
+    ContainerImage,
+    OCI_REVISION_LABEL,
+    sanitizeOciRevision,
+} from '../model/container';
 import { getImageVersion } from '../model/versionSource';
 import {
     CONFIG_LIMIT,
     MANIFEST_LIMIT,
+    MissingManifestError,
     Descriptor,
     VersionTarget,
     imageConfigDescriptor,
+    isDigest,
+    matchesManifestDigest,
     matchesPlatform,
     parseRegistryJson,
     readRegistryJson,
     versionTarget,
 } from './imageManifest';
+import { aliasWindow, TagAlias, TagAliasCache } from './tagAliases';
 import { groupCandidatesByKind, UpdateCandidates } from '../tag';
 import { getVersion } from '../configuration';
-import { applyProxyConfig, maskProxy } from '../http/proxy';
 
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_PULL_CONCURRENCY = 1;
+const MAX_METADATA_CACHE_SIZE = 1000;
 const MAX_RATE_LIMIT_RETRIES = 2;
 const RATE_LIMIT_BACKOFF_BASE_MS = 2000;
+const MIN_RETRY_AFTER_MS = 100;
 const MAX_RETRY_AFTER_MS = 60000;
+const DURATION_UNIT_TO_MS: Record<string, number> = {
+    ns: 1 / 1_000_000,
+    us: 1 / 1_000,
+    µs: 1 / 1_000,
+    μs: 1 / 1_000,
+    ms: 1,
+    s: 1_000,
+    m: 60_000,
+};
+const MANIFEST_ACCEPT =
+    'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json';
 
 export interface RegistryPushHint {
     host: string;
@@ -33,6 +62,10 @@ export interface RegistryPushHint {
 }
 
 export interface RegistryManifest {
+    /** Installed-byte comparison proof; never a registry address. */
+    installedManifestMatch?: true;
+    /** Verified HEAD identity for comparison; use digest to address the manifest. */
+    comparisonDigest?: string;
     digest?: string;
     indexDigest?: string;
     version?: number;
@@ -49,6 +82,7 @@ export interface RegistryManifest {
 export interface RegistryImageConfig {
     created?: string;
     version?: string;
+    revision?: string;
 }
 
 /**
@@ -171,20 +205,35 @@ export function isNonContainerArtifact(
     return false;
 }
 
-export function getHeaderContentType(
-    headers?: Record<string, any>,
+export type RegistryResponseHeaders =
+    Headers | Record<string, string | string[] | undefined>;
+
+function getResponseHeader(
+    headers: RegistryResponseHeaders | undefined,
+    name: string,
 ): string | undefined {
     if (!headers || typeof headers !== 'object') {
         return undefined;
     }
-    const contentTypeKey = Object.keys(headers).find(
-        (key) => key.toLowerCase() === 'content-type',
+    if (typeof (headers as Headers).get === 'function') {
+        return (headers as Headers).get(name) ?? undefined;
+    }
+    const record = headers as Record<string, string | string[] | undefined>;
+    const lower = name.toLowerCase();
+    const matchedKey = Object.keys(record).find(
+        (key) => key.toLowerCase() === lower,
     );
-    if (!contentTypeKey) {
+    if (!matchedKey) {
         return undefined;
     }
-    const rawValue = headers[contentTypeKey];
-    const value = Array.isArray(rawValue) ? rawValue[0] : rawValue;
+    const rawValue = record[matchedKey];
+    return Array.isArray(rawValue) ? rawValue[0] : rawValue;
+}
+
+export function getHeaderContentType(
+    headers?: RegistryResponseHeaders,
+): string | undefined {
+    const value = getResponseHeader(headers, 'content-type');
     if (typeof value === 'string') {
         return value.split(';')[0].trim().toLowerCase();
     }
@@ -255,6 +304,7 @@ export async function resolveUpdateCandidatesByKind(
         warn?: (msg: string) => void;
         debug?: (msg: string) => void;
     },
+    resolveKindTags?: (tags: string[]) => Promise<string | undefined>,
 ): Promise<UpdateCandidates> {
     const resolvedIndex = tagsCandidates.indexOf(resolvedTag);
     if (resolvedIndex === -1) {
@@ -273,12 +323,16 @@ export async function resolveUpdateCandidatesByKind(
             continue;
         }
         try {
-            const { tag } = await resolveCandidateTag(
-                registryProvider,
-                container.image,
-                tags,
-                logContainer,
-            );
+            const tag = resolveKindTags
+                ? await resolveKindTags(tags)
+                : (
+                      await resolveCandidateTag(
+                          registryProvider,
+                          container.image,
+                          tags,
+                          logContainer,
+                      )
+                  ).tag;
             if (tag) {
                 updateCandidates[kind] = tag;
             }
@@ -419,9 +473,47 @@ export class Registry extends Component {
     private pullsDeferredUntil = 0;
 
     protected readonly tagCache: Map<string, RegistryTagCacheEntry> = new Map();
+    private readonly tagAliases = new TagAliasCache();
+    private readonly imageConfigCache = new Map<string, RegistryImageConfig>();
+    private readonly tagDigestHints = new Map<string, string>();
+    private readonly immutableManifestCache = new Map<
+        string,
+        RegistryManifest
+    >();
 
     clearTagCache(): void {
         this.tagCache.clear();
+        this.imageConfigCache.clear();
+        this.tagDigestHints.clear();
+        this.immutableManifestCache.clear();
+    }
+
+    private lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+        if (!cache.has(key)) {
+            return undefined;
+        }
+        const value = cache.get(key) as V;
+        cache.delete(key);
+        cache.set(key, value);
+        return value;
+    }
+
+    private lruSet<V>(
+        cache: Map<string, V>,
+        key: string,
+        value: V,
+        maxSize = MAX_METADATA_CACHE_SIZE,
+    ): void {
+        if (cache.has(key)) {
+            cache.delete(key);
+        }
+        cache.set(key, value);
+        if (cache.size > maxSize) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) {
+                cache.delete(oldestKey);
+            }
+        }
     }
 
     protected getTagCacheKey(image: ContainerImage): string {
@@ -472,6 +564,9 @@ export class Registry extends Component {
             });
             return true;
         } catch (error: any) {
+            if (isHttpError(error) && error.status === 404) {
+                return false;
+            }
             if (error?.response?.status === 404) {
                 return false;
             }
@@ -685,8 +780,8 @@ export class Registry extends Component {
      */
     async authenticate(
         _image: ContainerImage,
-        requestOptions: AxiosRequestConfig,
-    ): Promise<AxiosRequestConfig> {
+        requestOptions: HttpRequestOptions,
+    ): Promise<HttpRequestOptions> {
         return requestOptions;
     }
 
@@ -713,7 +808,7 @@ export class Registry extends Component {
      */
     protected async paginateTags(
         image: ContainerImage,
-        firstPage?: AxiosResponse<RegistryTagsList>,
+        firstPage?: HttpResponse<RegistryTagsList>,
         startingCursor?: string,
     ): Promise<string[]> {
         const tags: string[] = [];
@@ -727,7 +822,7 @@ export class Registry extends Component {
         if (page) {
             const pageTags = page.data && page.data.tags ? page.data.tags : [];
             tags.push(...pageTags);
-            const rawLinkHeader = page.headers ? page.headers.link : undefined;
+            const rawLinkHeader = getResponseHeader(page.headers, 'link');
             const nextLink = parseNextLink(rawLinkHeader);
             hasNext = nextLink !== undefined;
             link = rawLinkHeader;
@@ -753,11 +848,13 @@ export class Registry extends Component {
             try {
                 page = await this.getTagsPage(image, lastItem, link);
             } catch (error: any) {
-                if (error?.response?.status === 429 && tags.length > 0) {
+                const status = isHttpError(error)
+                    ? error.status
+                    : error?.response?.status;
+                if (status === 429) {
                     this.log.warn(
-                        `Rate limit reached for ${image.name} after ${pageCount} pages; returning ${tags.length} partial tags`,
+                        `Rate limit reached for ${image.name} after ${pageCount} pages; aborting tag pagination to avoid partial results`,
                     );
-                    break;
                 }
                 throw error;
             }
@@ -767,8 +864,7 @@ export class Registry extends Component {
                 page && page.data && page.data.tags ? page.data.tags : [];
             tags.push(...pageTags);
 
-            const rawLinkHeader =
-                page && page.headers ? page.headers.link : undefined;
+            const rawLinkHeader = getResponseHeader(page?.headers, 'link');
             const nextLink = parseNextLink(rawLinkHeader);
             hasNext = nextLink !== undefined;
             link = rawLinkHeader;
@@ -806,6 +902,91 @@ export class Registry extends Component {
         });
     }
 
+    getTagVersions(
+        image: ContainerImage,
+        manifests: readonly (RegistryManifest | undefined)[],
+    ) {
+        return this.tagAliases.resolve(
+            image,
+            manifests,
+            () => this.scanTagAliases(image),
+            (error) => this.getRetryAfterMs(error),
+        );
+    }
+
+    /** Update tag caches can start at the running tag or contain only partial results. */
+    private async scanTagAliases(image: ContainerImage): Promise<TagAlias[]> {
+        const repository = `${image.registry.url}/${image.name}`;
+        const first = new URL(`${repository}/tags/list?n=1000`);
+        const tags: string[] = [];
+        let url = first;
+        for (let page = 1; ; page++) {
+            const { status, data, headers } =
+                await this.callRegistry<RegistryTagsList>({
+                    image,
+                    url: url.href,
+                    alias: true,
+                    resolveWithFullResponse: true,
+                });
+            if (
+                status !== 200 ||
+                data?.name !== image.name ||
+                !Array.isArray(data.tags) ||
+                data.tags.some((tag) => typeof tag !== 'string')
+            )
+                return [];
+            tags.push(...data.tags);
+            const linkHeader = getResponseHeader(headers, 'link');
+            if (!linkHeader) {
+                // Older registries can silently stop on a full page without a Link.
+                const requested = Number(url.searchParams.get('n') ?? 1000);
+                if (
+                    !Number.isSafeInteger(requested) ||
+                    data.tags.length >= requested
+                )
+                    return [];
+                break;
+            }
+            const next = parseNextLink(linkHeader);
+            if (!next || page >= Math.min(2, this.configuration.maxpages ?? 2))
+                return [];
+            url = new URL(
+                resolveNextPageUrl(image.registry.url, image.name, next),
+            );
+            if (
+                url.pathname !== first.pathname ||
+                url.username ||
+                url.password ||
+                url.hash ||
+                url.href === first.href
+            )
+                return [];
+            if (this.configuration.pagethrottle) {
+                await new Promise((resolve) =>
+                    setTimeout(resolve, this.configuration.pagethrottle),
+                );
+            }
+        }
+        const aliases: TagAlias[] = [];
+        for (const tag of aliasWindow(tags)) {
+            const response = await this.callRegistry({
+                image,
+                method: 'head',
+                url: `${repository}/manifests/${tag}`,
+                headers: { Accept: MANIFEST_ACCEPT },
+                alias: true,
+                resolveWithFullResponse: true,
+            });
+            const digest = getResponseHeader(
+                response.headers,
+                'docker-content-digest',
+            );
+            if (response.status !== 200 || !isDigest(digest)) return [];
+            aliases.push({ version: tag.replace(/^v/, ''), digest });
+        }
+        return aliases;
+    }
+
     /**
      * Get image manifest for a remote tag.
      */
@@ -813,12 +994,62 @@ export class Registry extends Component {
         image: ContainerImage,
         digest?: string,
         selectVersion: boolean | 'single-platform' = false,
+        options?: { compareInstalled?: boolean; allowHeadCache?: boolean },
     ): Promise<RegistryManifest> {
         if (selectVersion && digest) assertValidOciDigest(digest);
         const tagOrDigest = digest || image.tag.value;
+        const useHeadCache = Boolean(
+            options?.allowHeadCache &&
+            !digest &&
+            !selectVersion &&
+            !options?.compareInstalled,
+        );
+        const repoKey = this.getTagCacheKey(image);
+        const tagHintKey = `${repoKey}:${image.tag.value}`;
+        const platformKey = `${image.os || ''}/${image.architecture || ''}/${image.variant || ''}`;
+
+        if (useHeadCache) {
+            const hintedDigest = this.lruGet(this.tagDigestHints, tagHintKey);
+            if (hintedDigest) {
+                const manifestCacheKey = `${repoKey}@${hintedDigest}@${platformKey}`;
+                const cachedManifest = this.lruGet(
+                    this.immutableManifestCache,
+                    manifestCacheKey,
+                );
+                if (cachedManifest) {
+                    try {
+                        const headResponse = await this.callRegistry({
+                            image,
+                            method: 'head',
+                            url: `${image.registry.url}/${image.name}/manifests/${image.tag.value}`,
+                            headers: {
+                                Accept: MANIFEST_ACCEPT,
+                            },
+                            resolveWithFullResponse: true,
+                        });
+                        const headDigest = getResponseHeader(
+                            headResponse?.headers,
+                            'docker-content-digest',
+                        );
+                        if (
+                            isDigest(headDigest) &&
+                            headDigest === hintedDigest
+                        ) {
+                            this.log.debug(
+                                `${this.getId()} - Manifest HEAD cache hit for ${image.name}:${image.tag.value} (${headDigest})`,
+                            );
+                            return { ...cachedManifest };
+                        }
+                        this.tagDigestHints.delete(tagHintKey);
+                    } catch {
+                        this.tagDigestHints.delete(tagHintKey);
+                    }
+                }
+            }
+        }
+
         let manifestDigestFound;
         let manifestMediaType;
-        let configDigestFound;
         this.log.debug(
             `${this.getId()} - Get ${image.name}:${tagOrDigest} manifest`,
         );
@@ -827,27 +1058,37 @@ export class Registry extends Component {
             image,
             url: `${image.registry.url}/${image.name}/manifests/${tagOrDigest}`,
             headers: {
-                Accept: 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
+                Accept: MANIFEST_ACCEPT,
             },
             resolveWithFullResponse: true,
+            responseType: 'buffer',
             ...(selectVersion ? { rawLimit: MANIFEST_LIMIT } : {}),
         });
+        const body = response?.data ?? response;
+        const raw = Buffer.isBuffer(body) ? body : undefined;
         const responseManifests: RegistryManifestResponse = selectVersion
-            ? readRegistryJson(response.data, MANIFEST_LIMIT)
-            : response && response.data
-              ? response.data
-              : response;
-        const rootContentDigest =
-            response && response.headers
-                ? response.headers['docker-content-digest']
-                : undefined;
-        if (responseManifests) {
-            // Legacy history can carry the complete image environment.
-            if (!selectVersion && responseManifests.schemaVersion !== 1) {
-                log.debug(
-                    `Found manifests [${JSON.stringify(responseManifests)}]`,
+            ? readRegistryJson(body, MANIFEST_LIMIT)
+            : raw
+              ? parseRegistryJson(raw.toString('utf8').replace(/^\uFEFF/, ''))
+              : body;
+        const rootContentDigest = getResponseHeader(
+            response?.headers,
+            'docker-content-digest',
+        );
+        const cacheManifestIfEligible = (
+            manifest: RegistryManifest,
+        ): RegistryManifest => {
+            if (useHeadCache && isDigest(rootContentDigest)) {
+                this.lruSet(this.tagDigestHints, tagHintKey, rootContentDigest);
+                this.lruSet(
+                    this.immutableManifestCache,
+                    `${repoKey}@${rootContentDigest}@${platformKey}`,
+                    { ...manifest },
                 );
             }
+            return manifest;
+        };
+        if (responseManifests) {
             if (isNonContainerArtifact(responseManifests)) {
                 this.log.debug(
                     `${this.getId()} - Manifest for ${image.name}:${tagOrDigest} is a non-container OCI artifact`,
@@ -960,20 +1201,78 @@ export class Registry extends Component {
                     effectiveMediaType ===
                         'application/vnd.oci.image.manifest.v1+json'
                 ) {
-                    // Single-platform manifest (no list/index) => the reference
-                    // we already fetched it by (tag or digest) *is* the manifest
-                    // identifier. Do not use responseManifests.config.digest here;
-                    // that's the digest of the config blob, not of the manifest,
-                    // and is not a valid value to re-request a manifest with.
-                    log.debug(
-                        `Manifest found with [reference=${tagOrDigest}, mediaType=${effectiveMediaType}]`,
+                    if (response.status !== 200 || !raw) {
+                        throw new Error(
+                            'Direct manifest GET requires HTTP 200 and raw bytes',
+                        );
+                    }
+                    const installedManifestMatch =
+                        !digest &&
+                        image.digest?.watch &&
+                        matchesManifestDigest(raw, image.digest.repo);
+                    const comparisonOnly = Boolean(
+                        installedManifestMatch &&
+                        options?.compareInstalled &&
+                        !selectVersion,
                     );
-                    manifestDigestFound = tagOrDigest;
-                    manifestMediaType = effectiveMediaType;
-                    // This response IS the platform manifest, so its config
-                    // digest is already known; remember it so callers wanting
-                    // the config blob need not re-fetch the manifest.
-                    configDigestFound = responseManifests.config?.digest;
+                    const verifiedGetDigest = matchesManifestDigest(
+                        raw,
+                        rootContentDigest,
+                    )
+                        ? rootContentDigest
+                        : undefined;
+                    const configDigest = responseManifests.config?.digest;
+                    const direct: RegistryManifest = {
+                        version: 2,
+                        ...(configDigest ? { configDigest } : {}),
+                        ...(installedManifestMatch
+                            ? { installedManifestMatch: true }
+                            : {}),
+                    };
+                    // Reuse the installed identity only when the registry advertises
+                    // that exact digest for the verified bytes. Otherwise retain HEAD.
+                    const resolved =
+                        comparisonOnly &&
+                        verifiedGetDigest &&
+                        verifiedGetDigest === image.digest.repo
+                            ? verifiedGetDigest
+                            : await this.resolveDirectManifestDigest(
+                                  image,
+                                  tagOrDigest,
+                                  effectiveMediaType,
+                                  raw,
+                                  digest,
+                                  verifiedGetDigest,
+                                  comparisonOnly,
+                                  Boolean(selectVersion),
+                              );
+                    // An explicit successful GET established this exact route.
+                    // Another digest for the same bytes may not be routable.
+                    if (resolved) {
+                        direct.digest = digest ?? resolved;
+                        if (digest && resolved !== digest) {
+                            direct.comparisonDigest = resolved;
+                        }
+                    }
+                    if (selectVersion && resolved) {
+                        direct.versionTarget = versionTarget(
+                            image,
+                            raw,
+                            {
+                                ...responseManifests,
+                                mediaType:
+                                    responseManifests.mediaType ||
+                                    getHeaderContentType(response.headers),
+                            },
+                            resolved,
+                            rootContentDigest,
+                            digest,
+                        );
+                    }
+                    this.log.debug(
+                        `Direct manifest resolved [digest=${direct.digest ?? 'unavailable'}, version=2]`,
+                    );
+                    return cacheManifestIfEligible(direct);
                 }
             } else if (responseManifests.schemaVersion === 1) {
                 log.debug('Manifests found with schemaVersion = 1');
@@ -989,7 +1288,7 @@ export class Registry extends Component {
                 log.debug(
                     `Manifest found with [digest=${manifestFound.digest}, created=${manifestFound.created}, version=${manifestFound.version}]`,
                 );
-                return manifestFound;
+                return cacheManifestIfEligible(manifestFound);
             }
             if (
                 (manifestDigestFound &&
@@ -1014,17 +1313,14 @@ export class Registry extends Component {
                         resolveWithFullResponse: true,
                     });
                 const resolvedDigest =
-                    responseManifest?.headers?.['docker-content-digest'] ||
-                    manifestDigestFound;
+                    getResponseHeader(
+                        responseManifest?.headers,
+                        'docker-content-digest',
+                    ) || manifestDigestFound;
                 const manifestFound: RegistryManifest = {
                     digest: resolvedDigest,
                     version: 2,
                     ...(indexDigest ? { indexDigest } : {}),
-                    // Only present when the fetched manifest carried it, i.e.
-                    // not for a multi-arch index.
-                    ...(configDigestFound
-                        ? { configDigest: configDigestFound }
-                        : {}),
                 };
                 if (selectVersion) {
                     manifestFound.versionTarget = versionTarget(
@@ -1051,7 +1347,7 @@ export class Registry extends Component {
                 log.debug(
                     `Manifest found with [digest=${manifestFound.digest}, indexDigest=${manifestFound.indexDigest}, version=${manifestFound.version}]`,
                 );
-                return manifestFound;
+                return cacheManifestIfEligible(manifestFound);
             }
             if (
                 (manifestDigestFound &&
@@ -1068,11 +1364,78 @@ export class Registry extends Component {
                 log.debug(
                     `Manifest found with [digest=${manifestFound.digest}, version=${manifestFound.version}]`,
                 );
-                return manifestFound;
+                return cacheManifestIfEligible(manifestFound);
             }
         }
         // Empty result...
         throw new Error('Unexpected error; no manifest found');
+    }
+
+    private async resolveDirectManifestDigest(
+        image: ContainerImage,
+        reference: string,
+        mediaType: string,
+        raw: Buffer,
+        requestedDigest: string | undefined,
+        verifiedGetDigest: string | undefined,
+        comparisonOnly: boolean,
+        selectVersion: boolean,
+    ): Promise<string | undefined> {
+        if (requestedDigest && !matchesManifestDigest(raw, requestedDigest)) {
+            throw new Error(
+                'Direct manifest requested digest does not match the GET body',
+            );
+        }
+        const head = await this.callRegistry({
+            image,
+            method: 'head',
+            ...(selectVersion ? { rawLimit: MANIFEST_LIMIT } : {}),
+            url: `${image.registry.url}/${image.name}/manifests/${reference}`,
+            headers: { Accept: mediaType },
+            resolveWithFullResponse: true,
+        });
+        if (head.status !== 200) {
+            throw new Error('Direct manifest HEAD requires HTTP 200');
+        }
+        const headDigest = getResponseHeader(
+            head.headers,
+            'docker-content-digest',
+        );
+        if (!headDigest) {
+            if (requestedDigest) return requestedDigest;
+            if (verifiedGetDigest) {
+                // A verified GET header proves content identity, not that this
+                // registry will serve a follow-up request at that address.
+                const confirmation = await this.callRegistry<Buffer>({
+                    image,
+                    url: `${image.registry.url}/${image.name}/manifests/${verifiedGetDigest}`,
+                    headers: { Accept: mediaType },
+                    responseType: 'buffer',
+                    ...(selectVersion ? { rawLimit: MANIFEST_LIMIT } : {}),
+                    resolveWithFullResponse: true,
+                });
+                if (
+                    confirmation.status !== 200 ||
+                    !Buffer.isBuffer(confirmation.data) ||
+                    !confirmation.data.equals(raw)
+                ) {
+                    throw new Error(
+                        'Direct manifest fallback digest address does not match the GET body',
+                    );
+                }
+                return verifiedGetDigest;
+            }
+            if (comparisonOnly) return undefined;
+            throw new Error(
+                'Direct manifest has no verifiable digest in GET or HEAD',
+            );
+        }
+        if (!matchesManifestDigest(raw, headDigest)) {
+            throw new Error(
+                'Direct manifest HEAD digest does not match the GET body',
+            );
+        }
+        return headDigest;
     }
 
     /**
@@ -1091,10 +1454,27 @@ export class Registry extends Component {
         manifestDigest: string,
         knownConfigDigest?: string,
         selection?: { source: string; target?: VersionTarget },
+        options?: { allowCache?: boolean },
     ): Promise<RegistryImageConfig> {
         this.log.debug(
             `${this.getId()} - Get ${image.name}@${manifestDigest} image config`,
         );
+
+        const canUseConfigCache = Boolean(
+            options?.allowCache && isDigest(manifestDigest) && !selection,
+        );
+        const configCacheKey = canUseConfigCache
+            ? `${this.getTagCacheKey(image)}@${manifestDigest}`
+            : undefined;
+        if (configCacheKey) {
+            const cached = this.lruGet(this.imageConfigCache, configCacheKey);
+            if (cached) {
+                this.log.debug(
+                    `${this.getId()} - Image config cache hit for ${image.name}@${manifestDigest}`,
+                );
+                return { ...cached };
+            }
+        }
 
         let descriptor = selection?.target?.config;
         const child = selection?.target?.child;
@@ -1164,6 +1544,9 @@ export class Registry extends Component {
                 CONFIG_LIMIT,
                 descriptor,
             );
+            const revision = sanitizeOciRevision(
+                blob?.config?.Labels?.[OCI_REVISION_LABEL],
+            );
             return {
                 created:
                     typeof blob?.created === 'string' &&
@@ -1175,12 +1558,16 @@ export class Registry extends Component {
                     matchesPlatform(image, blob)
                         ? getImageVersion(selection.source, blob.config)
                         : undefined,
+                ...(revision !== undefined ? { revision } : {}),
             };
         }
         const configBlob = data as RegistryConfigBlobResponse;
 
         const rawVersion =
             configBlob?.config?.Labels?.['org.opencontainers.image.version'];
+        const revision = sanitizeOciRevision(
+            configBlob?.config?.Labels?.[OCI_REVISION_LABEL],
+        );
         const imageConfig: RegistryImageConfig = {
             created: configBlob?.created || undefined,
             // Images built with `ARG VERSION` + `LABEL ...version=$VERSION` and no
@@ -1190,10 +1577,16 @@ export class Registry extends Component {
                 typeof rawVersion === 'string' && rawVersion.trim() !== ''
                     ? rawVersion.trim()
                     : undefined,
+            ...(revision !== undefined ? { revision } : {}),
         };
         this.log.debug(
             `Image config found with [created=${imageConfig.created}, version=${imageConfig.version}]`,
         );
+        if (configCacheKey) {
+            this.lruSet(this.imageConfigCache, configCacheKey, {
+                ...imageConfig,
+            });
+        }
         return imageConfig;
     }
 
@@ -1210,17 +1603,20 @@ export class Registry extends Component {
     async callRegistry<T = any>(options: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
         rawLimit?: number;
+        alias?: boolean;
         resolveWithFullResponse: true;
-    }): Promise<AxiosResponse<T>>;
+    }): Promise<HttpResponse<T>>;
 
     async callRegistry<T = any>(options: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
         rawLimit?: number;
         resolveWithFullResponse?: false;
     }): Promise<T>;
@@ -1232,16 +1628,20 @@ export class Registry extends Component {
         headers = {
             Accept: 'application/json',
         },
+        responseType = 'json',
         rawLimit,
+        alias,
         resolveWithFullResponse = false,
     }: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
         rawLimit?: number;
+        alias?: boolean;
         resolveWithFullResponse?: boolean;
-    }): Promise<T | AxiosResponse<T>> {
+    }): Promise<T | HttpResponse<T>> {
         if (image?.registry?.url) {
             const expectedOrigin = new URL(image.registry.url).origin;
             const targetUrl = new URL(url);
@@ -1265,47 +1665,89 @@ export class Registry extends Component {
             }
         }
 
+        const normalizedMethod = method.toUpperCase() as HttpMethod;
+        const effectiveResponseType = rawLimit ? 'buffer' : responseType;
+
         // Request options
-        const axiosOptions: AxiosRequestConfig = applyProxyConfig(
-            {
-                url,
-                method,
-                headers: {
-                    'User-Agent': getUserAgent(),
-                    ...(headers || {}),
-                },
-                responseType: rawLimit ? 'arraybuffer' : 'json',
-                ...(rawLimit
-                    ? { maxContentLength: rawLimit, timeout: 12000 }
-                    : {}),
+        const requestOptions: HttpRequestOptions = {
+            url,
+            method: normalizedMethod,
+            headers: {
+                'User-Agent': getUserAgent(),
+                ...(headers || {}),
             },
-            this.configuration?.proxy,
-        );
-        let axiosOptionsWithAuth: AxiosRequestConfig | undefined;
+            responseType: effectiveResponseType,
+            ...(this.configuration?.proxy
+                ? { proxy: this.configuration.proxy }
+                : {}),
+            // Alias lookups have a strict request budget, including redirects and retries.
+            ...(alias
+                ? {
+                      redirect: 'manual' as const,
+                      timeout: 12000,
+                      maxBytes: MANIFEST_LIMIT,
+                  }
+                : {}),
+            ...(rawLimit ? { maxBytes: rawLimit, timeout: 12000 } : {}),
+        };
+        let requestOptionsWithAuth: HttpRequestOptions | undefined;
 
         for (let retry = 0; ; retry += 1) {
             try {
                 const response = await this.withRequestPermit(async () => {
                     const start = new Date().getTime();
                     try {
-                        axiosOptionsWithAuth =
-                            axiosOptionsWithAuth ||
-                            (await this.authenticate(image, axiosOptions));
-                        return (await axios(
-                            axiosOptionsWithAuth,
-                        )) as AxiosResponse<T>;
+                        requestOptionsWithAuth =
+                            requestOptionsWithAuth ||
+                            (await this.authenticate(image, requestOptions));
+                        return await httpRequest<T>(requestOptionsWithAuth);
                     } finally {
                         this.observePrometheusSummaryTags(start);
                     }
                 });
+                if (effectiveResponseType === 'buffer') {
+                    const data = response.data;
+                    if (isArrayBuffer(data)) {
+                        response.data = Buffer.from(data) as T;
+                    } else if (
+                        !Buffer.isBuffer(data) &&
+                        ArrayBuffer.isView(data)
+                    ) {
+                        response.data = Buffer.from(
+                            data.buffer,
+                            data.byteOffset,
+                            data.byteLength,
+                        ) as T;
+                    }
+                }
                 return resolveWithFullResponse ? response : response.data;
             } catch (error: any) {
-                // Axios errors can contain the raw config and authorization headers.
+                const errorStatus = isHttpError(error)
+                    ? error.status
+                    : error?.response?.status;
+                if (
+                    rawLimit &&
+                    requestOptionsWithAuth &&
+                    normalizedMethod === 'GET' &&
+                    isHttpError(error) &&
+                    error.status === 404 &&
+                    error.url === url
+                ) {
+                    const digest = url.split('/').pop();
+                    if (
+                        isDigest(digest) &&
+                        url ===
+                            `${image.registry.url}/${image.name}/manifests/${digest}`
+                    ) {
+                        throw new MissingManifestError(digest);
+                    }
+                }
                 const failure = rawLimit
                     ? new Error('Registry image metadata unavailable')
                     : error;
                 if (
-                    error?.response?.status !== 429 ||
+                    alias ||
+                    errorStatus !== 429 ||
                     retry >= MAX_RATE_LIMIT_RETRIES
                 ) {
                     throw failure;
@@ -1322,7 +1764,10 @@ export class Registry extends Component {
                     throw failure;
                 }
 
-                const delay = retryAfter ?? this.getRateLimitBackoffMs(retry);
+                const delay =
+                    retryAfter !== undefined
+                        ? Math.max(MIN_RETRY_AFTER_MS, retryAfter)
+                        : this.getRateLimitBackoffMs(retry);
                 this.log.warn(
                     `Registry rate limited; retry ${retry + 1}/${MAX_RATE_LIMIT_RETRIES} in ${delay}ms`,
                 );
@@ -1403,19 +1848,34 @@ export class Registry extends Component {
     }
 
     private getRetryAfterMs(error: any): number | undefined {
-        const headers = error?.response?.headers;
-        const retryAfter =
-            typeof headers?.get === 'function'
-                ? headers.get('retry-after')
-                : headers?.['retry-after'];
+        const headers: RegistryResponseHeaders | undefined = isHttpError(error)
+            ? error.headers
+            : error?.response?.headers;
+        const retryAfter = getResponseHeader(headers, 'retry-after');
 
         if (retryAfter === undefined || retryAfter === null) {
             return undefined;
         }
 
         const retryAfterString = String(retryAfter).trim();
-        if (/^\d+$/.test(retryAfterString)) {
-            return Number(retryAfterString) * 1000;
+        if (!retryAfterString) {
+            return undefined;
+        }
+
+        // Numeric seconds (integer or decimal, e.g. "2" or "0.5")
+        if (/^\d+(?:\.\d+)?$/.test(retryAfterString)) {
+            return Math.ceil(Number(retryAfterString) * 1000);
+        }
+
+        // Duration with explicit unit (e.g. Go duration from GHCR like "421.404µs", "250ms", "1.5s", "2m")
+        const durationMatch = retryAfterString.match(
+            /^(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s|m)$/i,
+        );
+        if (durationMatch) {
+            const value = Number(durationMatch[1]);
+            const multiplier =
+                DURATION_UNIT_TO_MS[durationMatch[2].toLowerCase()];
+            return Math.ceil(value * multiplier);
         }
 
         const retryAt = Date.parse(retryAfterString);

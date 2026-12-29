@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import logger from '../../log';
 
 const log = logger.child({ component: 'store-migrations' });
@@ -237,6 +237,19 @@ export const migrations: Migration[] = [
         ],
     },
     {
+        id: 12,
+        name: '0012_container_delay_strategy',
+        sql: [`ALTER TABLE containers ADD COLUMN delay_strategy TEXT;`],
+    },
+    {
+        id: 13,
+        name: '0013_image_and_result_revision',
+        sql: [
+            `ALTER TABLE container_images ADD COLUMN revision TEXT;`,
+            `ALTER TABLE container_results_history ADD COLUMN revision TEXT;`,
+        ],
+    },
+    {
         // Fork-owned migration. Parked at 9005 (not 5..8) so it can never
         // occupy an id upstream is about to use; see FORK_MIGRATION_ID_BASE.
         id: 9005,
@@ -260,7 +273,7 @@ export const migrations: Migration[] = [
  * Matched by name, so it is a no-op on fresh databases and on databases that
  * have already been renumbered. Runs before the applied-set is read.
  */
-function renumberLegacyForkMigrations(sqlite: Database.Database) {
+function renumberLegacyForkMigrations(sqlite: DatabaseSync) {
     for (const entry of LEGACY_ID_RENUMBERING) {
         const row = sqlite
             .prepare('SELECT id, name FROM __wud_migrations WHERE id = ?')
@@ -307,7 +320,7 @@ function renumberLegacyForkMigrations(sqlite: Database.Database) {
  * Without this a skipped migration shows up much later as an opaque SQL error
  * from whichever query happens to touch the missing table first.
  */
-function verifySchema(sqlite: Database.Database) {
+function verifySchema(sqlite: DatabaseSync) {
     const present = new Set(
         (
             sqlite
@@ -359,7 +372,7 @@ function isApplied(
     return true;
 }
 
-function existingTables(sqlite: Database.Database): Set<string> {
+function existingTables(sqlite: DatabaseSync): Set<string> {
     return new Set(
         (
             sqlite
@@ -369,7 +382,7 @@ function existingTables(sqlite: Database.Database): Set<string> {
     );
 }
 
-export function runMigrations(sqlite: Database.Database) {
+export function runMigrations(sqlite: DatabaseSync) {
     sqlite.exec(`
         CREATE TABLE IF NOT EXISTS __wud_migrations (
             id INTEGER PRIMARY KEY NOT NULL,
@@ -395,37 +408,46 @@ export function runMigrations(sqlite: Database.Database) {
             log.info(
                 `Applying DDL migration ${migration.id} (${migration.name})`,
             );
-            sqlite.transaction(() => {
-                // Every statement is guarded (IF NOT EXISTS / column checks), so
-                // re-running a migration whose table vanished restores it without
-                // disturbing existing data.
+            let recorded = false;
+            sqlite.exec('BEGIN');
+            try {
                 for (const query of migration.sql) {
                     sqlite.exec(query);
                 }
-                if (alreadyRecorded) {
-                    // The name is the identity and it is already in the journal;
-                    // only the table was missing. Nothing to record.
-                    return;
+                if (!alreadyRecorded) {
+                    const holder = sqlite
+                        .prepare(
+                            'SELECT name FROM __wud_migrations WHERE id = ?',
+                        )
+                        .get(migration.id) as { name: string } | undefined;
+                    if (holder) {
+                        // Never overwrite a foreign row. The schema is what matters,
+                        // and verifySchema() below confirms it.
+                        log.error(
+                            `Cannot record migration "${migration.name}": id ${migration.id} is held by "${holder.name}"`,
+                        );
+                    } else {
+                        sqlite
+                            .prepare(
+                                'INSERT INTO __wud_migrations (id, name) VALUES (?, ?)',
+                            )
+                            .run(migration.id, migration.name);
+                        recorded = true;
+                    }
                 }
-                const holder = sqlite
-                    .prepare('SELECT name FROM __wud_migrations WHERE id = ?')
-                    .get(migration.id) as { name: string } | undefined;
-                if (holder) {
-                    // Never overwrite a foreign row. The schema is what matters,
-                    // and verifySchema() below confirms it.
-                    log.error(
-                        `Cannot record migration "${migration.name}": id ${migration.id} is held by "${holder.name}"`,
-                    );
-                    return;
+                sqlite.exec('COMMIT');
+            } catch (err) {
+                try {
+                    sqlite.exec('ROLLBACK');
+                } catch {
+                    // Ignore rollback error if transaction is already closed
                 }
-                sqlite
-                    .prepare(
-                        'INSERT INTO __wud_migrations (id, name) VALUES (?, ?)',
-                    )
-                    .run(migration.id, migration.name);
-            })();
-            appliedNames.add(migration.name);
-            presentTables = existingTables(sqlite);
+                throw err;
+            }
+            if (recorded) {
+                appliedNames.add(migration.name);
+                presentTables = existingTables(sqlite);
+            }
         }
     }
 

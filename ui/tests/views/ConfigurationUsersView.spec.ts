@@ -3,16 +3,16 @@ import ConfigurationUsersView from '@/views/ConfigurationUsersView.vue';
 import * as userService from '@/services/user';
 import * as authService from '@/services/auth';
 
-jest.mock('@/services/user', () => ({
-  listUsers: jest.fn(),
-  createUser: jest.fn(),
-  updateUser: jest.fn(),
-  deleteUser: jest.fn(),
-  revokeUserTokens: jest.fn(),
+vi.mock('@/services/user', () => ({
+  listUsers: vi.fn(),
+  createUser: vi.fn(),
+  updateUser: vi.fn(),
+  deleteUser: vi.fn(),
+  revokeUserTokens: vi.fn(),
 }));
 
-jest.mock('@/services/auth', () => ({
-  getUser: jest.fn(),
+vi.mock('@/services/auth', () => ({
+  getUser: vi.fn(),
 }));
 
 const mockUsers: any[] = [
@@ -34,10 +34,10 @@ const mockUsers: any[] = [
 
 describe('ConfigurationUsersView.vue', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
-    (userService.listUsers as jest.Mock).mockResolvedValue([...mockUsers]);
-    (authService.getUser as jest.Mock).mockResolvedValue({ id: 'u1', username: 'admin', role: 'admin' });
-    (userService.revokeUserTokens as jest.Mock).mockResolvedValue({
+    vi.clearAllMocks();
+    (userService.listUsers as ReturnType<typeof vi.fn>).mockResolvedValue([...mockUsers]);
+    (authService.getUser as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'u1', username: 'admin', role: 'admin' });
+    (userService.revokeUserTokens as ReturnType<typeof vi.fn>).mockResolvedValue({
       message: 'API tokens revoked successfully',
       revokedCount: 2,
     });
@@ -47,7 +47,7 @@ describe('ConfigurationUsersView.vue', () => {
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
-          eventBus: { emit: jest.fn() },
+          eventBus: { emit: vi.fn() },
         },
       },
     });
@@ -65,7 +65,7 @@ describe('ConfigurationUsersView.vue', () => {
   });
 
   it('opens add user dialog and creates a user', async () => {
-    (userService.createUser as jest.Mock).mockResolvedValue({
+    (userService.createUser as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: 'u3',
       username: 'newuser',
       role: 'ro',
@@ -75,7 +75,7 @@ describe('ConfigurationUsersView.vue', () => {
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
-          eventBus: { emit: jest.fn() },
+          eventBus: { emit: vi.fn() },
         },
       },
     });
@@ -96,7 +96,7 @@ describe('ConfigurationUsersView.vue', () => {
   });
 
   it('opens edit user dialog and updates a user', async () => {
-    (userService.updateUser as jest.Mock).mockResolvedValue({
+    (userService.updateUser as ReturnType<typeof vi.fn>).mockResolvedValue({
       ...mockUsers[1],
       role: 'admin',
     });
@@ -104,7 +104,7 @@ describe('ConfigurationUsersView.vue', () => {
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
-          eventBus: { emit: jest.fn() },
+          eventBus: { emit: vi.fn() },
         },
       },
     });
@@ -122,12 +122,12 @@ describe('ConfigurationUsersView.vue', () => {
   });
 
   it('opens delete dialog and deletes user', async () => {
-    (userService.deleteUser as jest.Mock).mockResolvedValue(undefined);
+    (userService.deleteUser as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
-          eventBus: { emit: jest.fn() },
+          eventBus: { emit: vi.fn() },
         },
       },
     });
@@ -142,11 +142,11 @@ describe('ConfigurationUsersView.vue', () => {
   });
 
   it('resets local user password with revokeTokens checked by default and honors unchecked state', async () => {
-    (userService.updateUser as jest.Mock).mockResolvedValue({ ...mockUsers[0] });
+    (userService.updateUser as ReturnType<typeof vi.fn>).mockResolvedValue({ ...mockUsers[0] });
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
-          eventBus: { emit: jest.fn() },
+          eventBus: { emit: vi.fn() },
         },
       },
     });
@@ -163,7 +163,7 @@ describe('ConfigurationUsersView.vue', () => {
       revokeTokens: true,
     });
 
-    (userService.updateUser as jest.Mock).mockClear();
+    (userService.updateUser as ReturnType<typeof vi.fn>).mockClear();
     vm.openEditDialog(mockUsers[0]);
     vm.editUserPassword = 'AnotherPassword123!';
     vm.editUserRevokeTokens = false;
@@ -176,7 +176,7 @@ describe('ConfigurationUsersView.vue', () => {
   });
 
   it('opens revoke tokens dialog and revokes all API tokens for a user', async () => {
-    const emit = jest.fn();
+    const emit = vi.fn();
     const wrapper = mount(ConfigurationUsersView, {
       global: {
         provide: {
@@ -193,5 +193,43 @@ describe('ConfigurationUsersView.vue', () => {
     expect(userService.revokeUserTokens).toHaveBeenCalledWith('u2');
     expect(vm.revokeTokensDialog).toBe(false);
     expect(emit).toHaveBeenCalledWith('notify', 'Revoked 2 API tokens for operator', 'success');
+  });
+
+  it('renders role select #item slot subtitles under Vuetify 4 item semantics (raw item)', async () => {
+    const wrapper = mount(ConfigurationUsersView, {
+      global: {
+        provide: {
+          eventBus: { emit: vi.fn() },
+        },
+        stubs: {
+          'v-select': {
+            props: ['items', 'modelValue'],
+            template: `
+              <div class="v-select-stub">
+                <template v-for="(item, index) in items" :key="index">
+                  <slot name="item" :item="item" :props="{ title: item.title }" />
+                </template>
+              </div>
+            `,
+          },
+          'v-list-item': {
+            props: ['title', 'subtitle'],
+            template: '<div class="v-list-item-stub"><span class="title">{{ title }}</span><span class="subtitle">{{ subtitle }}</span></div>',
+          },
+        },
+      },
+    });
+    const vm = wrapper.vm as any;
+
+    vm.openAddDialog();
+    vm.openEditDialog(mockUsers[0]);
+    await wrapper.vm.$nextTick();
+
+    const subtitles = wrapper.findAll('.v-list-item-stub .subtitle').map((el) => el.text());
+    expect(subtitles).toContain('Full access to system, users, and all resources');
+    expect(subtitles).toContain('Can trigger updates and modify containers & triggers');
+    expect(subtitles).toContain('Can view containers, triggers, and logs only');
+    // Both Add and Edit user dialogs render all 3 role options (6 total)
+    expect(subtitles).toHaveLength(6);
   });
 });

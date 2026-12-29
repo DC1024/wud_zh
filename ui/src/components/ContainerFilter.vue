@@ -5,7 +5,7 @@
       <!-- Left side: Icon, Title & Counts -->
       <div class="d-flex align-center gap-2 toolbar-heading">
         <v-icon color="primary" size="24" class="mr-2">mdi-docker</v-icon>
-        <span class="text-subtitle-1 font-weight-bold mr-2 toolbar-title">{{ $t('filter.containers') }}</span>
+        <span class="text-title-medium font-weight-bold mr-2 toolbar-title">{{ $t('filter.containers') }}</span>
         <v-chip
           v-if="totalCount !== undefined"
           size="small"
@@ -75,11 +75,10 @@
             <v-btn
               v-if="hasActiveFilters"
               variant="text"
-              color="grey"
               size="small"
               density="comfortable"
               prepend-icon="mdi-filter-off-outline"
-              class="mr-2"
+              class="mr-2 text-medium-emphasis"
               @click="resetFilters"
             >
               {{ $t('filter.reset') }}
@@ -105,7 +104,7 @@
     </div>
 
     <!-- Bottom Filters Row: Selects & Autocomplete -->
-    <v-row v-show="showFilters" :id="`${filtersId}-fields`" dense>
+    <v-row v-show="showFilters" :id="`${filtersId}-fields`" density="compact">
       <v-col cols="12" sm="6" md="4" lg="2">
         <v-text-field
           :hide-details="true"

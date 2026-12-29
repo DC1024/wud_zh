@@ -1463,4 +1463,114 @@ describe('Container Store (SQLite)', () => {
             expect(validated.delayMajor).toBe('7d');
         });
     });
+
+    describe('delayStrategy persistence & migration 0012 (#1685)', () => {
+        test('migration 0012_container_delay_strategy adds nullable delay_strategy column to containers', () => {
+            const sqlite = getSqlite();
+            const applied = sqlite
+                .prepare('SELECT id, name FROM __wud_migrations WHERE id = 12')
+                .get() as { id: number; name: string } | undefined;
+            expect(applied).toEqual({
+                id: 12,
+                name: '0012_container_delay_strategy',
+            });
+
+            const columns = sqlite
+                .prepare('PRAGMA table_info(containers)')
+                .all() as { name: string; type: string; notnull: number }[];
+            const col = columns.find((c) => c.name === 'delay_strategy');
+            expect(col).toBeDefined();
+            expect(col?.notnull).toBe(0);
+        });
+
+        test('insertContainer, getContainer, updateContainer, clearing, and completeContainerShapeForApi round-trip delayStrategy', () => {
+            const withStrategy = {
+                ...sampleContainer,
+                id: 'container-delay-strategy',
+                delay: '7d',
+                delayStrategy: 'matured',
+            };
+            container.insertContainer(withStrategy);
+            expect(
+                container.getContainer('container-delay-strategy')
+                    ?.delayStrategy,
+            ).toBe('matured');
+
+            container.updateContainer({
+                ...withStrategy,
+                delayStrategy: 'latest',
+            });
+            expect(
+                container.getContainer('container-delay-strategy')
+                    ?.delayStrategy,
+            ).toBe('latest');
+
+            container.updateContainer({
+                ...sampleContainer,
+                id: 'container-delay-strategy',
+                delay: '7d',
+            });
+            expect(
+                container.getContainer('container-delay-strategy')
+                    ?.delayStrategy,
+            ).toBeUndefined();
+
+            const apiShaped = container.completeContainerShapeForApi({
+                ...sampleContainer,
+                delayStrategy: 'matured',
+            } as any);
+            expect(apiShaped.delayStrategy).toBe('matured');
+        });
+
+        test('persists image.revision and result.revision and supports limited formatted history', () => {
+            const withRevision = {
+                ...sampleContainer,
+                id: 'container-revision',
+                image: {
+                    ...sampleContainer.image,
+                    revision: 'aaaaaaa',
+                },
+                result: {
+                    tag: '2.0.0',
+                    revision: 'bbbbbbb',
+                },
+            };
+
+            container.insertContainer(withRevision);
+            const loaded = container.getContainer('container-revision');
+            expect(loaded?.image.revision).toBe('aaaaaaa');
+            expect(loaded?.result?.revision).toBe('bbbbbbb');
+
+            // Update with new tag & revision appends a second history row
+            container.updateContainer({
+                ...withRevision,
+                result: {
+                    tag: '2.1.0',
+                    revision: 'ccccccc',
+                },
+            });
+            const updated = container.getContainer('container-revision');
+            expect(updated?.result?.revision).toBe('ccccccc');
+
+            const allHistory =
+                container.getContainerHistory('container-revision');
+            expect(allHistory).toHaveLength(2);
+
+            const limited = container.getContainerHistory(
+                'container-revision',
+                1,
+            );
+            expect(limited).toHaveLength(1);
+            const formatted = container.formatContainerHistoryRow(limited[0]);
+            expect(formatted.tag).toBe('2.1.0');
+            expect(formatted.revision).toBe('ccccccc');
+            expect(formatted.checkedAt).toBeDefined();
+
+            const apiShaped = container.completeContainerShapeForApi(
+                updated as any,
+            );
+            expect(apiShaped.image.revision).toBe('aaaaaaa');
+            expect(apiShaped.result?.revision).toBe('ccccccc');
+        });
+    });
 });

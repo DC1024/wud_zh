@@ -9,9 +9,11 @@ module.exports = {
             'ts-jest',
             {
                 useESM: true,
+                diagnostics: false,
                 tsconfig: {
                     module: 'ESNext',
                     moduleResolution: 'node',
+                    isolatedModules: true,
                 },
             },
         ],
@@ -19,8 +21,10 @@ module.exports = {
             'ts-jest',
             {
                 useESM: true,
+                diagnostics: false,
                 tsconfig: {
                     allowJs: true,
+                    isolatedModules: true,
                 },
             },
         ],
@@ -30,7 +34,7 @@ module.exports = {
     },
     extensionsToTreatAsEsm: ['.ts'],
     transformIgnorePatterns: [
-        'node_modules/(?!(oauth4webapi|openid-client|jose)/)',
+        'node_modules/(?!(oauth4webapi|openid-client|jose|@xmpp|drizzle-orm)/)',
     ],
     coverageDirectory: 'coverage',
     collectCoverageFrom: [

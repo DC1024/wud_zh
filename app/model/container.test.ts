@@ -573,6 +573,12 @@ test('addUpdateKindProperty should compute semverDiff for digest update when ver
         { v1: '1.0.0', v2: '1.0.1', expected: 'patch' },
         { v1: '1.0.0-rc.1', v2: '1.0.0-rc.2', expected: 'prerelease' },
         { v1: '1.0.0', v2: '1.0.0', expected: 'rebuild' },
+        { v1: 'v1.0.0', v2: '1.0.0', expected: 'rebuild' },
+        { v1: '4.0.13.2932', v2: '4.0.13.2932', expected: 'rebuild' },
+        { v1: '4.0.13.2932', v2: '4.0.14.2933', expected: 'patch' },
+        { v1: '4.0.13.2932', v2: '4.1.13.2933', expected: 'minor' },
+        { v1: '4.0.13.2932', v2: '5.0.13.2933', expected: 'major' },
+        { v1: 'nightly', v2: 'nightly', expected: 'unknown' },
         { v1: 'invalid-alpha', v2: 'invalid-beta', expected: 'unknown' },
     ];
 
@@ -3273,6 +3279,38 @@ describe('HTTP(S) URI scheme restriction across container links', () => {
             );
         });
 
+        test.each([
+            ['4.0.13.2932', '4.0.13.2933'],
+            ['v4.0.13.2932-ls274', 'v4.0.13.2933-ls275'],
+            ['4.0.13', '4.0.13.0'],
+            ['4.0.13.2932', '4.0.13'],
+        ])(
+            'digest version %s to %s stays unknown without applying a patch delay',
+            (local, remote) => {
+                const candidate = makeContainer({
+                    delayPatch: '7d',
+                    image: {
+                        tag: { value: 'stable', semver: false },
+                        digest: { watch: true, value: 'sha256:aaa' },
+                        version: local,
+                    },
+                    result: {
+                        tag: 'stable',
+                        digest: 'sha256:bbb',
+                        version: remote,
+                    },
+                });
+                expect(candidate.updateAvailable).toBe(true);
+                expect(candidate.updateKind).toMatchObject({
+                    kind: 'digest',
+                    semverDiff: 'unknown',
+                });
+                expect(
+                    container.resolveEffectiveDelayMs(candidate),
+                ).toBeUndefined();
+            },
+        );
+
         test('uses per-kind delay for digest updates with OCI SemVer versions and falls back on rebuild', () => {
             const digestPatch = makeContainer({
                 delay: '5d',
@@ -3364,6 +3402,304 @@ describe('HTTP(S) URI scheme restriction across container links', () => {
             });
             expect(container.hasTransitionedOutOfCooldown(inDb, fresh)).toBe(
                 true,
+            );
+        });
+    });
+
+    describe('delayStrategy, hasAnyPositiveDelay, and resolveDelayMsForTag (#1685)', () => {
+        const makeContainer = (overrides: Record<string, any> = {}) =>
+            container.validate({
+                id: 'c1',
+                name: 'app',
+                watcher: 'local',
+                image: {
+                    id: 'img1',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'org/app',
+                    tag: { value: '1.2.3', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+                ...overrides,
+            });
+
+        test('parseDelayStrategy normalizes valid values and rejects unknown ones', () => {
+            expect(container.parseDelayStrategy('latest')).toBe('latest');
+            expect(container.parseDelayStrategy('  MATURED  ')).toBe('matured');
+            expect(container.parseDelayStrategy('unknown')).toBeUndefined();
+            expect(container.parseDelayStrategy('')).toBeUndefined();
+            expect(container.parseDelayStrategy(undefined)).toBeUndefined();
+        });
+
+        test('validate accepts valid delayStrategy values and rejects invalid ones', () => {
+            expect(
+                makeContainer({ delayStrategy: 'MATURED' }).delayStrategy,
+            ).toBe('matured');
+            expect(
+                makeContainer({ delayStrategy: 'latest' }).delayStrategy,
+            ).toBe('latest');
+            expect(
+                makeContainer({ delayStrategy: null }).delayStrategy,
+            ).toBeNull();
+            expect(() => makeContainer({ delayStrategy: 'invalid' })).toThrow();
+        });
+
+        test('hasAnyPositiveDelay detects whether any delay is strictly positive', () => {
+            expect(container.hasAnyPositiveDelay(makeContainer())).toBe(false);
+            expect(
+                container.hasAnyPositiveDelay(
+                    makeContainer({
+                        delay: '0s',
+                        delayPatch: '0s',
+                        delayMinor: '0s',
+                        delayMajor: '0s',
+                    }),
+                ),
+            ).toBe(false);
+            expect(
+                container.hasAnyPositiveDelay(makeContainer({ delay: '1h' })),
+            ).toBe(true);
+            expect(
+                container.hasAnyPositiveDelay(
+                    makeContainer({ delayPatch: '30m' }),
+                ),
+            ).toBe(true);
+            expect(
+                container.hasAnyPositiveDelay(
+                    makeContainer({ delayMinor: '1d' }),
+                ),
+            ).toBe(true);
+            expect(
+                container.hasAnyPositiveDelay(
+                    makeContainer({ delayMajor: '7d' }),
+                ),
+            ).toBe(true);
+        });
+
+        test('resolveDelayMsForTag resolves per-SemVer delays, respects 0s without fallback, and applies transformTags', () => {
+            const c = makeContainer({
+                delay: '24h',
+                delayPatch: '0s',
+                delayMinor: '3d',
+                delayMajor: '7d',
+            });
+
+            expect(container.resolveDelayMsForTag(c, '1.2.4')).toBe(0);
+            expect(container.resolveDelayMsForTag(c, '1.3.0')).toBe(
+                3 * 24 * 3600 * 1000,
+            );
+            expect(container.resolveDelayMsForTag(c, '2.0.0')).toBe(
+                7 * 24 * 3600 * 1000,
+            );
+            expect(container.resolveDelayMsForTag(c, '1.2.4-rc.1')).toBe(0);
+
+            // With transformTags
+            const transformed = makeContainer({
+                delay: '24h',
+                delayMinor: '2d',
+                transformTags: '^v(\\d+\\.\\d+\\.\\d+)$ => $1',
+                image: {
+                    id: 'img1',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'org/app',
+                    tag: { value: 'v1.0.0', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+            });
+            expect(container.resolveDelayMsForTag(transformed, 'v1.1.0')).toBe(
+                2 * 24 * 3600 * 1000,
+            );
+
+            // Non-semver falls back to generic delay
+            const nonSemver = makeContainer({
+                delay: '12h',
+                delayMajor: '7d',
+                image: {
+                    id: 'img1',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'org/app',
+                    tag: { value: 'stable', semver: false },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+            });
+            expect(container.resolveDelayMsForTag(nonSemver, 'next')).toBe(
+                12 * 3600 * 1000,
+            );
+        });
+    });
+
+    describe('OCI metadata enrichment (revision, forge info, changelogUrl fallback)', () => {
+        test('sanitizeOciRevision accepts valid revisions and rejects invalid/oversized/control-char values', () => {
+            expect(container.sanitizeOciRevision('  abc1234  ')).toBe(
+                'abc1234',
+            );
+            expect(container.sanitizeOciRevision('')).toBeUndefined();
+            expect(container.sanitizeOciRevision('   ')).toBeUndefined();
+            expect(container.sanitizeOciRevision(null)).toBeUndefined();
+            expect(container.sanitizeOciRevision(12345)).toBeUndefined();
+            expect(container.sanitizeOciRevision('abc\ndef')).toBeUndefined();
+            expect(
+                container.sanitizeOciRevision('a'.repeat(129)),
+            ).toBeUndefined();
+            expect(container.sanitizeOciRevision('a'.repeat(128))).toBe(
+                'a'.repeat(128),
+            );
+        });
+
+        test('deriveForgeInfo supports clean GitHub, GitLab (with subgroups), and Codeberg repo roots only', () => {
+            const gh = container.deriveForgeInfo(
+                'https://github.com/getwud/wud.git',
+            );
+            expect(gh?.provider).toBe('github');
+            expect(gh?.repoUrl).toBe('https://github.com/getwud/wud');
+            expect(gh?.releasesUrl).toBe(
+                'https://github.com/getwud/wud/releases',
+            );
+            expect(gh?.compareUrlTemplate('aaaaaaa', 'bbbbbbb')).toBe(
+                'https://github.com/getwud/wud/compare/aaaaaaa...bbbbbbb',
+            );
+
+            const gl = container.deriveForgeInfo(
+                'https://gitlab.com/group/subgroup/repo/',
+            );
+            expect(gl?.provider).toBe('gitlab');
+            expect(gl?.releasesUrl).toBe(
+                'https://gitlab.com/group/subgroup/repo/-/releases',
+            );
+            expect(gl?.compareUrlTemplate('1111111', '2222222')).toBe(
+                'https://gitlab.com/group/subgroup/repo/-/compare/1111111...2222222',
+            );
+
+            const cb = container.deriveForgeInfo(
+                'https://codeberg.org/owner/app',
+            );
+            expect(cb?.provider).toBe('codeberg');
+            expect(cb?.releasesUrl).toBe(
+                'https://codeberg.org/owner/app/releases',
+            );
+
+            // Non-root or non-forge URLs are rejected
+            expect(
+                container.deriveForgeInfo(
+                    'https://github.com/getwud/wud/releases',
+                ),
+            ).toBeUndefined();
+            expect(
+                container.deriveForgeInfo(
+                    'https://gitlab.com/group/repo/-/blob/main/README.md',
+                ),
+            ).toBeUndefined();
+            expect(
+                container.deriveForgeInfo(
+                    'https://github.com/getwud/wud?tab=readme',
+                ),
+            ).toBeUndefined();
+            expect(
+                container.deriveForgeInfo('https://example.com/org/repo'),
+            ).toBeUndefined();
+        });
+
+        test('resolveContainerMetadata falls back org.opencontainers.image.url to upstreamUrl only for clean forge roots and derives changelogUrl', () => {
+            const fromOciUrl = container.validate({
+                id: 'c-oci-url',
+                name: 'app',
+                watcher: 'local',
+                labels: {
+                    'org.opencontainers.image.url':
+                        'https://github.com/getwud/wud',
+                },
+                image: {
+                    id: 'img1',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'getwud/wud',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                    revision: 'abcdef123456',
+                },
+                result: {
+                    tag: '1.1.0',
+                    revision: 'fedcba654321',
+                },
+            });
+
+            expect(fromOciUrl.upstreamUrl).toBe(
+                'https://github.com/getwud/wud',
+            );
+            expect(fromOciUrl.changelogUrl).toBe(
+                'https://github.com/getwud/wud/releases',
+            );
+            expect(fromOciUrl.image.revision).toBe('abcdef123456');
+            expect(fromOciUrl.result?.revision).toBe('fedcba654321');
+
+            // Non-forge org.opencontainers.image.url stays in documentationUrl, not upstreamUrl
+            const nonForge = container.validate({
+                id: 'c-non-forge',
+                name: 'app2',
+                watcher: 'local',
+                labels: {
+                    'org.opencontainers.image.url': 'https://getwud.app/docs',
+                },
+                image: {
+                    id: 'img2',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'getwud/wud',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+            });
+            expect(nonForge.upstreamUrl).toBeUndefined();
+            expect(nonForge.changelogUrl).toBeUndefined();
+            expect(nonForge.documentationUrl).toBe('https://getwud.app/docs');
+
+            // Explicit wud.link.changelog takes precedence over forge fallback
+            const explicitChangelog = container.validate({
+                id: 'c-explicit-cl',
+                name: 'app3',
+                watcher: 'local',
+                labels: {
+                    'org.opencontainers.image.source':
+                        'https://github.com/getwud/wud',
+                    'wud.link.changelog': 'https://getwud.app/changelog',
+                },
+                image: {
+                    id: 'img3',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io/v2',
+                    },
+                    name: 'getwud/wud',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+            });
+            expect(explicitChangelog.changelogUrl).toBe(
+                'https://getwud.app/changelog',
             );
         });
     });

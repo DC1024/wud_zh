@@ -1,8 +1,40 @@
 // @ts-nocheck
 import fs from 'fs';
 import joi from 'joi';
-import setValue from 'set-value';
 import { Request } from 'express';
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function setNestedValue(
+    target: Record<string, unknown>,
+    path: string,
+    value: unknown,
+): void {
+    if (!path) {
+        return;
+    }
+    const keys = path.split('.');
+    let current: Record<string, unknown> = target;
+    for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (FORBIDDEN_KEYS.has(key)) {
+            return;
+        }
+        if (i === keys.length - 1) {
+            current[key] = value;
+        } else {
+            const next = current[key];
+            if (
+                next === null ||
+                typeof next !== 'object' ||
+                Array.isArray(next)
+            ) {
+                current[key] = {};
+            }
+            current = current[key] as Record<string, unknown>;
+        }
+    }
+}
 
 const VAR_FILE_SUFFIX = '__FILE';
 
@@ -26,7 +58,7 @@ export function get(prop, env = process.env) {
             `${prop}.`,
             '',
         );
-        setValue(object, matchingPropPathWithoutPrefix, envVarValue);
+        setNestedValue(object, matchingPropPathWithoutPrefix, envVarValue);
     });
     return object;
 }
@@ -285,6 +317,66 @@ export function getPrometheusConfiguration() {
         throw configurationToValidate.error;
     }
     return configurationToValidate.value;
+}
+
+export type McpMode = 'readonly' | 'manage' | 'full';
+
+export interface McpConfiguration {
+    enabled: boolean;
+    mode: McpMode;
+    ratelimit: number;
+    allowedOrigins: string[];
+}
+
+/**
+ * Get MCP server configuration (WUD_MCP_*).
+ */
+export function getMcpConfiguration(): McpConfiguration {
+    const configurationFromEnv = get('wud.mcp', wudEnvVars);
+    const configurationSchema = joi.object().keys({
+        enabled: joi.boolean().default(false),
+        mode: joi
+            .string()
+            .trim()
+            .lowercase()
+            .valid('readonly', 'manage', 'full')
+            .default('readonly'),
+        ratelimit: joi.number().integer().min(0).default(60),
+        allowed: joi
+            .object({
+                origins: joi.string().allow('').optional(),
+            })
+            .optional(),
+        allowedorigins: joi.string().allow('').optional(),
+    });
+
+    const validation = configurationSchema.validate(configurationFromEnv || {});
+    if (validation.error) {
+        throw validation.error;
+    }
+
+    const rawOrigins =
+        validation.value.allowed?.origins ??
+        validation.value.allowedorigins ??
+        '';
+    const allowedOrigins =
+        typeof rawOrigins === 'string' && rawOrigins.trim() !== ''
+            ? [
+                  ...new Set(
+                      rawOrigins
+                          .split(',')
+                          .map((origin) => origin.trim())
+                          .filter((origin) => origin.length > 0),
+                  ),
+              ]
+            : [];
+
+    return {
+        enabled: validation.value.enabled,
+        mode: validation.value.mode,
+        ratelimit: validation.value.ratelimit,
+        allowedOrigins,
+    };
 }
 
 export function getPublicUrl(req: Request) {

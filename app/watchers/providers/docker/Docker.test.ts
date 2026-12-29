@@ -20,8 +20,20 @@ import { fullName } from '../../../model/container';
 
 // Mock all dependencies
 jest.mock('dockerode');
-jest.mock('node-cron');
-jest.mock('just-debounce');
+jest.mock('node-cron', () => {
+    const actual = jest.requireActual('node-cron');
+    return {
+        ...actual,
+        default: {
+            ...actual.default,
+            schedule: jest.fn(),
+            validate: actual.validate,
+        },
+        schedule: jest.fn(),
+        validate: actual.validate,
+    };
+});
+jest.mock('../../debounce');
 jest.mock('../../../event');
 jest.mock('../../../store/container');
 jest.mock('../../../store/watchPreference');
@@ -42,14 +54,14 @@ jest.mock('../../../tag', () => ({
     transform: jest.fn(),
 }));
 jest.mock('../../../prometheus/watcher');
-jest.mock('parse-docker-image-name');
+jest.mock('../../../model/imageRef');
 jest.mock('fs');
 
 import mockDockerode from 'dockerode';
 import mockCron from 'node-cron';
-import mockDebounce from 'just-debounce';
+import mockDebounce from '../../debounce';
 import mockFs from 'fs';
-import mockParse from 'parse-docker-image-name';
+import mockParse from '../../../model/imageRef';
 import * as mockTag from '../../../tag';
 import * as mockPrometheus from '../../../prometheus/watcher';
 
@@ -1576,9 +1588,11 @@ describe('Docker Watcher', () => {
 
             expect(warn).not.toHaveBeenCalled();
             expect(docker.onDockerEvent).toHaveBeenCalledTimes(3);
-            expect(docker.onDockerEvent.mock.calls[0][0]).toEqual(event);
-            expect(docker.onDockerEvent.mock.calls[1][0]).toEqual(event);
-            expect(docker.onDockerEvent.mock.calls[2][0]).toEqual(event);
+            for (let i = 0; i < 3; i += 1) {
+                const received = docker.onDockerEvent.mock.calls[i][0];
+                expect(Buffer.isBuffer(received)).toBe(true);
+                expect(received.equals(event)).toBe(true);
+            }
         });
 
         test('should update container status on other events', async () => {
@@ -6261,7 +6275,7 @@ describe('Docker Watcher', () => {
                     expect(formatErrorMessage(err)).toBe('(404) not found');
                 });
 
-                test('should extract Axios response data message', () => {
+                test('should extract HTTP response data message', () => {
                     const err = {
                         message: 'Request failed with status code 404',
                         response: {
@@ -6273,7 +6287,7 @@ describe('Docker Watcher', () => {
                     );
                 });
 
-                test('should extract Axios response data errors array', () => {
+                test('should extract HTTP response data errors array', () => {
                     const err = {
                         message: 'Request failed with status code 400',
                         response: {
@@ -6292,7 +6306,7 @@ describe('Docker Watcher', () => {
                     );
                 });
 
-                test('should extract Axios response string data', () => {
+                test('should extract HTTP response string data', () => {
                     const err = {
                         message: 'Request failed with status code 500',
                         response: {
@@ -8876,7 +8890,9 @@ describe('Docker Watcher', () => {
                     .mock.calls[0][0];
                 expect(updated.upstreamUrl).toBe('https://github.com/org/repo');
                 expect(updated.documentationUrl).toBe('https://docs.org.io/');
-                expect(updated.changelogUrl).toBeUndefined();
+                expect(updated.changelogUrl).toBe(
+                    'https://github.com/org/repo/releases',
+                );
                 expect(updated.link).toBe('https://docs.org.io/');
             });
 
@@ -8927,7 +8943,9 @@ describe('Docker Watcher', () => {
                     .mock.calls[0][0];
                 expect(updated.upstreamUrl).toBe('https://github.com/org/repo');
                 expect(updated.documentationUrl).toBeUndefined();
-                expect(updated.changelogUrl).toBeUndefined();
+                expect(updated.changelogUrl).toBe(
+                    'https://github.com/org/repo/releases',
+                );
                 expect(updated.link).toBe('https://github.com/org/repo');
             });
 
@@ -10344,6 +10362,106 @@ describe('Docker Watcher', () => {
             expect(updated.delayMinor).toBeUndefined();
             expect(updated.delayMajor).toBeUndefined();
             expect(storeContainer.updateContainer).toHaveBeenCalled();
+        });
+
+        test('extracts and updates delayStrategy from wud.watch.delay.strategy label and watcher config (#1685)', async () => {
+            const schema = docker.getConfigurationSchema();
+            expect(
+                schema.validate({
+                    delaystrategy: 'matured',
+                    delaymaxcandidates: 30,
+                }).error,
+            ).toBeUndefined();
+            expect(
+                schema.validate({ delaystrategy: 'invalid' }).error,
+            ).toBeDefined();
+            expect(
+                schema.validate({ delaymaxcandidates: 101 }).error,
+            ).toBeDefined();
+
+            await docker.register('watcher', 'docker', 'test', {
+                delay: '7d',
+                delaystrategy: 'matured',
+                delaymaxcandidates: 15,
+            });
+            const containerModule = await import('../../../model/container');
+            (containerModule.validate as jest.Mock).mockImplementation(
+                (c) => c,
+            );
+            const rawContainer = {
+                Id: 'matured-delay-c1',
+                Names: ['/app'],
+                Image: 'nginx:1.2.3',
+                ImageID: 'sha256:1234',
+                State: 'running',
+                Labels: { 'wud.watch': 'true' },
+            };
+            storeContainer.getContainer.mockReturnValue(undefined);
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:1234',
+                Architecture: 'amd64',
+                Os: 'linux',
+                Created: '2026-01-01T00:00:00Z',
+                RepoDigests: [],
+                Config: { Labels: {} },
+            });
+
+            const created = await docker.addImageDetailsToContainer(
+                rawContainer,
+                { sanitizedLabels: rawContainer.Labels },
+            );
+            expect(created.delayStrategy).toBe('matured');
+
+            // Store-hit update: label overrides to latest
+            storeContainer.getContainer.mockReturnValue({ ...created });
+            storeContainer.updateContainer.mockClear();
+            const updatedLabels = {
+                'wud.watch': 'true',
+                'wud.watch.delay.strategy': 'latest',
+            };
+            const updated = await docker.addImageDetailsToContainer(
+                { ...rawContainer, Labels: updatedLabels },
+                { sanitizedLabels: updatedLabels },
+            );
+            expect(updated.delayStrategy).toBe('latest');
+            expect(storeContainer.updateContainer).toHaveBeenCalled();
+        });
+
+        test('extracts sanitized org.opencontainers.image.revision from image inspect metadata', async () => {
+            await docker.register('watcher', 'docker', 'test', {});
+            const containerModule = await import('../../../model/container');
+            (containerModule.validate as jest.Mock).mockImplementation(
+                (c) => c,
+            );
+            storeContainer.getContainer.mockReturnValue(undefined);
+            mockImage.inspect.mockResolvedValue({
+                Id: 'sha256:rev123',
+                Architecture: 'amd64',
+                Os: 'linux',
+                Created: '2026-01-01T00:00:00Z',
+                RepoDigests: [],
+                Config: {
+                    Labels: {
+                        'org.opencontainers.image.revision':
+                            '  1234567890abcdef  ',
+                    },
+                },
+            });
+
+            const rawContainer = {
+                Id: 'container-rev-1',
+                Names: ['/app-rev'],
+                Image: 'org/app:1.0.0',
+                ImageID: 'sha256:rev123',
+                State: 'running',
+                Labels: { 'wud.watch': 'true' },
+            };
+
+            const created = await docker.addImageDetailsToContainer(
+                rawContainer,
+                { sanitizedLabels: rawContainer.Labels },
+            );
+            expect(created.image.revision).toBe('1234567890abcdef');
         });
     });
 });

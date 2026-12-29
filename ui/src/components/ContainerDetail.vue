@@ -19,7 +19,7 @@
               <v-icon size="small">mdi-clipboard</v-icon>
             </v-btn>
           </template>
-          <span class="text-caption">{{ $t('containers.copyToClipboard') }}</span>
+          <span class="text-body-small">{{ $t('containers.copyToClipboard') }}</span>
         </v-tooltip>
       </v-list-item-subtitle>
     </v-list-item>

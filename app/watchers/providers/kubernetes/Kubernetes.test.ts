@@ -7,7 +7,19 @@ jest.mock('@kubernetes/client-node', () => ({
     CoreV1Api: jest.fn(),
     BatchV1Api: jest.fn(),
 }));
-jest.mock('node-cron');
+jest.mock('node-cron', () => {
+    const actual = jest.requireActual('node-cron');
+    return {
+        ...actual,
+        default: {
+            ...actual.default,
+            schedule: jest.fn(),
+            validate: actual.validate,
+        },
+        schedule: jest.fn(),
+        validate: actual.validate,
+    };
+});
 jest.mock('../../../event');
 jest.mock('../../../store/container');
 jest.mock('../../../registry');
@@ -26,7 +38,7 @@ jest.mock('../../../tag', () => ({
     transform: jest.fn(),
 }));
 jest.mock('../../../prometheus/watcher');
-jest.mock('parse-docker-image-name');
+jest.mock('../../../model/imageRef');
 
 import {
     Kubernetes,
@@ -51,7 +63,7 @@ import {
     BatchV1Api,
 } from '@kubernetes/client-node';
 import mockCron from 'node-cron';
-import mockParse from 'parse-docker-image-name';
+import mockParse from '../../../model/imageRef';
 import * as mockTag from '../../../tag';
 import * as mockPrometheus from '../../../prometheus/watcher';
 import { UnsupportedArtifactError } from '../../../registries/Registry';
@@ -2102,6 +2114,60 @@ describe('Kubernetes Watcher', () => {
                 kubernetes.mapContainerToContainerReport(containerWithResult);
             expect(report.container).toBe(storedUpdated);
             expect(report.changed).toBe(true);
+        });
+
+        test('validates delaystrategy/delaymaxcandidates and maps watch.delay.strategy annotation (#1685)', async () => {
+            const schema = kubernetes.getConfigurationSchema();
+            expect(
+                schema.validate({
+                    delaystrategy: 'matured',
+                    delaymaxcandidates: 40,
+                }).error,
+            ).toBeUndefined();
+            expect(
+                schema.validate({ delaystrategy: 'invalid' }).error,
+            ).toBeDefined();
+
+            registry.getState.mockReturnValue({
+                registry: {
+                    hub: {
+                        getId: () => 'hub',
+                        match: () => true,
+                        normalizeImage: (img: any) => img,
+                        shouldWatchDigest: () => false,
+                    },
+                },
+            });
+            await kubernetes.register('watcher', 'kubernetes', 'test', {
+                delay: '7d',
+                delaystrategy: 'latest',
+            });
+            storeContainer.getContainer.mockReturnValue(undefined);
+            const workload = {
+                kind: 'Deployment' as const,
+                namespace: 'prod',
+                name: 'api',
+                annotations: {
+                    'getwud.app/watch.delay.strategy': 'matured',
+                },
+                containers: [{ name: 'app', image: 'nginx:1.27.0' }],
+            };
+            const created = await kubernetes.mapWorkloadContainerToWudContainer(
+                workload,
+                workload.containers[0],
+                'amd64',
+            );
+            expect(created.delayStrategy).toBe('matured');
+
+            storeContainer.getContainer.mockReturnValue(created);
+            storeContainer.updateContainer.mockClear();
+            const updated = await kubernetes.mapWorkloadContainerToWudContainer(
+                { ...workload, annotations: {} },
+                workload.containers[0],
+                'amd64',
+            );
+            expect(updated.delayStrategy).toBe('latest');
+            expect(storeContainer.updateContainer).toHaveBeenCalledTimes(1);
         });
     });
 });

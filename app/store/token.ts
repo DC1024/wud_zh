@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import { eq, and } from 'drizzle-orm';
-import { v4 as uuidv4 } from 'uuid';
 import { getDb } from './db';
 import { apiTokens } from './db/schema';
 import { getUserById, User } from './user';
@@ -38,7 +37,7 @@ export async function createToken(data: {
     expiresAt?: Date | null;
 }): Promise<{ token: ApiToken; rawSecret: string }> {
     const db = getDb();
-    const id = uuidv4();
+    const id = crypto.randomUUID();
     const rawSecret = `wud_${crypto.randomBytes(24).toString('hex')}`;
     const tokenHash = hashToken(rawSecret);
 
@@ -172,7 +171,7 @@ export async function deleteTokensByUserId(userId: string): Promise<number> {
         .delete(apiTokens)
         .where(eq(apiTokens.userId, userId))
         .run();
-    const revokedCount = result.changes ?? 0;
+    const revokedCount = Number(result.changes ?? 0);
     log.info(`Revoked ${revokedCount} API token(s) for user ${userId}`);
     return revokedCount;
 }

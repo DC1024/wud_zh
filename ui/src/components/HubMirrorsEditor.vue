@@ -4,8 +4,8 @@
       <v-toolbar color="surface" flat class="border-b px-2">
         <v-icon icon="mdi-docker" class="mr-2 text-primary" size="24"></v-icon>
         <div>
-          <div class="text-subtitle-1 font-weight-bold">{{ $t("hubMirrors.title") }}</div>
-          <div class="text-caption text-grey">{{ $t("hubMirrors.subtitle") }}</div>
+          <div class="text-title-medium font-weight-bold">{{ $t("hubMirrors.title") }}</div>
+          <div class="text-body-small text-medium-emphasis">{{ $t("hubMirrors.subtitle") }}</div>
         </div>
         <v-spacer></v-spacer>
         <v-btn icon="mdi-close" variant="text" size="small" @click="close"></v-btn>
@@ -22,7 +22,7 @@
         <template v-else>
           <!-- Edit list -->
           <div class="d-flex align-center justify-space-between mb-2">
-            <span class="text-subtitle-2 font-weight-bold text-medium-emphasis">
+            <span class="text-title-small font-weight-bold text-medium-emphasis">
               {{ $t("hubMirrors.uiList") }}
             </span>
             <v-chip size="x-small" variant="outlined" color="grey">{{ mirrors.length }}</v-chip>
@@ -51,10 +51,10 @@
           </div>
 
           <!-- Mirror rows -->
-          <div v-if="mirrors.length === 0" class="pa-4 text-center text-grey">
+          <div v-if="mirrors.length === 0" class="pa-4 text-center text-medium-emphasis">
             <v-icon size="32" class="mb-2 opacity-50">mdi-docker</v-icon>
-            <div class="text-body-2">{{ $t("hubMirrors.empty") }}</div>
-            <div class="text-caption text-grey">{{ $t("hubMirrors.effectiveFromEnv") }}</div>
+            <div class="text-body-medium">{{ $t("hubMirrors.empty") }}</div>
+            <div class="text-body-small text-medium-emphasis">{{ $t("hubMirrors.effectiveFromEnv") }}</div>
           </div>
 
           <v-list v-else density="compact" class="border rounded-lg py-0">
@@ -64,7 +64,7 @@
               class="py-2 px-3"
             >
               <div class="d-flex align-center">
-                <span class="text-body-2 font-weight-medium flex-grow-1 word-break-all mr-2">
+                <span class="text-body-medium font-weight-medium flex-grow-1 word-break-all mr-2">
                   {{ mirror }}
                 </span>
 
@@ -80,7 +80,7 @@
                     size="20"
                     class="mr-1"
                   ></v-icon>
-                  <span class="text-caption" :class="testResults[index].ok ? 'text-success' : 'text-error'">
+                  <span class="text-body-small" :class="testResults[index].ok ? 'text-success' : 'text-error'">
                     {{ statusLabel(testResults[index]) }}
                   </span>
                 </span>
@@ -134,13 +134,13 @@
           >
             <v-icon icon="mdi-information-outline" size="20" class="mr-2 text-primary flex-shrink-0"></v-icon>
             <div>
-              <div class="text-caption font-weight-bold text-medium-emphasis mb-1">
+              <div class="text-body-small font-weight-bold text-medium-emphasis mb-1">
                 {{ $t("hubMirrors.effectiveHint") }}
               </div>
               <div
                 v-for="(eff, idx) in effective"
                 :key="idx"
-                class="text-caption text-grey"
+                class="text-body-small text-medium-emphasis"
               >
                 {{ idx + 1 }}. {{ eff }}
               </div>

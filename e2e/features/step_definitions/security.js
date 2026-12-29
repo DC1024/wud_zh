@@ -23,6 +23,7 @@ const WATCHON_BAKED_CONTAINER = 'wud_sec_e2e_watchon_baked';
 const WATCHON_SELFHOOK_CONTAINER = 'wud_sec_e2e_watchon_selfhook';
 const WATCHON_CROSSHOOK_CONTAINER = 'wud_sec_e2e_watchon_crosshook';
 const WATCHON_WUDTARGET_CONTAINER = 'wud_sec_e2e_watchon_wudtarget';
+const WATCHON_STABLE_CONTAINER = 'wud_sec_e2e_watchon_stable';
 
 const ALL_CONTAINERS = [
     WATCHOFF_BAKED_CONTAINER,
@@ -30,6 +31,7 @@ const ALL_CONTAINERS = [
     WATCHON_SELFHOOK_CONTAINER,
     WATCHON_CROSSHOOK_CONTAINER,
     WATCHON_WUDTARGET_CONTAINER,
+    WATCHON_STABLE_CONTAINER,
     BYSTANDER_CONTAINER,
     REGISTRY_CONTAINER,
     PROXY_CONTAINER,
@@ -42,12 +44,14 @@ const BAKED_V1_IMAGE = `${REGISTRY_HOST}/sec-baked:1.0.0`;
 const BAKED_V2_IMAGE = `${REGISTRY_HOST}/sec-baked:2.0.0`;
 const CLEAN_V1_IMAGE = `${REGISTRY_HOST}/sec-clean:1.0.0`;
 const CLEAN_V2_IMAGE = `${REGISTRY_HOST}/sec-clean:2.0.0`;
+const STABLE_IMAGE = `${REGISTRY_HOST}/sec-clean:stable`;
 
 const TEST_IMAGES = [
     BAKED_V1_IMAGE,
     BAKED_V2_IMAGE,
     CLEAN_V1_IMAGE,
     CLEAN_V2_IMAGE,
+    STABLE_IMAGE,
     PROXY_IMAGE,
 ];
 
@@ -112,7 +116,7 @@ function httpRequest(urlString, options = {}) {
                     let json;
                     try {
                         json = JSON.parse(text);
-                    } catch (err) {
+                    } catch {
                         json = undefined;
                     }
                     resolve({
@@ -139,7 +143,6 @@ async function waitForHttp200(urlString, label, maxAttempts = 60) {
     let lastError = 'no response';
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
-            // eslint-disable-next-line no-await-in-loop
             const res = await httpRequest(urlString, { timeout: 2000 });
             if (res.statusCode === 200) {
                 return;
@@ -148,7 +151,6 @@ async function waitForHttp200(urlString, label, maxAttempts = 60) {
         } catch (err) {
             lastError = err.message;
         }
-        // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => {
             setTimeout(resolve, 500);
         });
@@ -187,7 +189,7 @@ async function ensureSecuritySandbox() {
 
     try {
         ensureImagePresent('alpine:latest');
-        ensureImagePresent('node:24-alpine');
+        ensureImagePresent('node:26-alpine');
         ensureImagePresent('registry:2');
 
         const proxyFixtureDir = path.resolve(__dirname, '../../fixtures/security');
@@ -347,8 +349,33 @@ async function ensureSecuritySandbox() {
         runDocker(['push', CLEAN_V1_IMAGE]);
         runDocker(['push', CLEAN_V2_IMAGE]);
 
+        // Publish stable at v2 but keep the local stable tag on v1.
+        runDocker(['tag', CLEAN_V2_IMAGE, STABLE_IMAGE]);
+        runDocker(['push', STABLE_IMAGE]);
+        // A local build may lack a RepoDigest until pulled from the registry.
+        runDocker(['pull', CLEAN_V1_IMAGE]);
+        runDocker(['tag', CLEAN_V1_IMAGE, STABLE_IMAGE]);
+
         // Remove local v2 tags so updates genuinely pull from the local registry.
         runDocker(['rmi', BAKED_V2_IMAGE, CLEAN_V2_IMAGE]);
+
+        runDocker([
+            'run',
+            '-d',
+            '--pull=never',
+            '--name',
+            WATCHON_STABLE_CONTAINER,
+            '-l',
+            'wud.watch.digest=true',
+            '-l',
+            'wud.tag.include=^stable$',
+            '-l',
+            'wud.version.source=tag:semver',
+            STABLE_IMAGE,
+            'tail',
+            '-f',
+            '/dev/null',
+        ]);
 
         // Bystander target container for cross-container hook refusal test.
         runDocker([

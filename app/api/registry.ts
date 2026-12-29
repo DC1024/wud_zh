@@ -1,18 +1,18 @@
 // @ts-nocheck
 import express from 'express';
-import axios from 'axios';
-import nocache from 'nocache';
+import nocache from './nocache';
+import { Agent } from 'undici';
 import { timingSafeEqual } from 'crypto';
 import * as registry from '../registry';
 import * as store from '../store/container';
 import * as event from '../event';
 import { Container } from '../model/container';
 import { RegistryPushHint } from '../registries/Registry';
+import { httpRequest, isHttpError } from '../http/client';
 import logger from '../log';
 import * as component from './component';
 import { requireRole } from './rbac';
 import * as hubMirrorStore from '../store/hubMirror';
-import * as https from 'https';
 import * as dns from 'dns';
 import * as net from 'net';
 
@@ -128,8 +128,8 @@ async function resolveAndGuard(base: string): Promise<{
  * GET /v2/ and inspect the `WWW-Authenticate` challenge.
  *
  * Hardened against SSRF: only http/https are allowed, redirects are disabled
- * (`maxRedirects: 0`), the resolved IP is pinned to defeat DNS-rebinding, and
- * private/internal targets are blocked unless explicitly permitted.
+ * (`redirect: 'manual'`), the resolved IP is pinned to defeat DNS-rebinding,
+ * and private/internal targets are blocked unless explicitly permitted.
  * @returns {{ok: boolean, status: number|string, kind: string, error?: string}}
  */
 async function probeMirror(url) {
@@ -160,54 +160,92 @@ async function probeMirror(url) {
         };
     }
     const parsed = new URL(base);
-    const opts: any = {
-        method: 'GET',
-        url: `${base}/v2/`,
-        validateStatus: () => true,
-        timeout: MIRROR_PROBE_TIMEOUT_MS,
-        maxRedirects: 0,
-    };
-    // Pin the resolved IP to close the DNS-rebinding TOCTOU window: connect
-    // directly to the resolved address while keeping the original Host header
-    // (and SNI for https) so the server still routes and validates correctly.
-    // We drive the connection target ourselves instead of relying on a custom
-    // dns lookup on the agent, which is not honoured on every Node build.
+
+    // Pin the resolved IP to close the DNS-rebinding TOCTOU window: keep the
+    // original hostname (so the Host header and TLS SNI stay correct) but force
+    // the socket to connect to the address that passed the SSRF guard.
+    let dispatcher: Agent | undefined;
     if (guard.ip) {
-        const ipLiteral = net.isIPv6(guard.ip) ? `[${guard.ip}]` : guard.ip;
-        const port = parsed.port ? `:${parsed.port}` : '';
-        const scheme = base.startsWith('https:') ? 'https' : 'http';
-        opts.url = `${scheme}://${ipLiteral}${port}/v2/`;
-        opts.headers = { Host: parsed.host };
-        if (scheme === 'https') {
-            opts.httpsAgent = new https.Agent({ servername: parsed.hostname });
-        }
+        const pinnedIp = guard.ip;
+        const pinnedFamily = guard.family ?? (net.isIPv6(pinnedIp) ? 6 : 4);
+        dispatcher = new Agent({
+            connect: {
+                lookup: (
+                    _hostname: string,
+                    options: any,
+                    callback: (
+                        err: NodeJS.ErrnoException | null,
+                        address: string | { address: string; family: number }[],
+                        family?: number,
+                    ) => void,
+                ) => {
+                    if (options && options.all) {
+                        callback(null, [
+                            { address: pinnedIp, family: pinnedFamily },
+                        ]);
+                    } else {
+                        callback(null, pinnedIp, pinnedFamily);
+                    }
+                },
+            } as any,
+        });
     }
-    try {
-        const response = await axios(opts);
-        const www = String(
-            (response.headers && response.headers['www-authenticate']) || '',
-        );
-        let kind = 'anonymous';
+
+    const classify = (www: string) => {
         if (/bearer/i.test(www)) {
-            kind = 'bearer';
-        } else if (/basic/i.test(www)) {
-            kind = 'basic';
+            return 'bearer';
+        }
+        if (/basic/i.test(www)) {
+            return 'basic';
+        }
+        return 'anonymous';
+    };
+
+    try {
+        const response = await httpRequest({
+            method: 'GET',
+            url: `${parsed.origin}/v2/`,
+            redirect: 'manual',
+            timeout: MIRROR_PROBE_TIMEOUT_MS,
+            responseType: 'text',
+            ...(dispatcher ? { dispatcher } : {}),
+        });
+        const www = String(response.headers.get('www-authenticate') || '');
+        if (response.status >= 300 && response.status < 400) {
+            return {
+                ok: false,
+                status: response.status,
+                kind: 'redirect',
+                auth: www.slice(0, 80),
+            };
         }
         return {
             ok: response.status === 200 || response.status === 401,
             status: response.status,
-            kind,
+            kind: classify(www),
             auth: www.slice(0, 80),
         };
     } catch (e: any) {
+        if (isHttpError(e)) {
+            // 401 (auth challenge) and any other 4xx/5xx are raised as
+            // HttpError; the status itself is the probe result.
+            return {
+                ok: e.status === 401,
+                status: e.status,
+                kind: classify(String(e.headers.get('www-authenticate') || '')),
+            };
+        }
         const msg = String((e && e.message) || e);
-        const redirected = /maxredirects/i.test(msg);
         return {
             ok: false,
             status: 'ERR',
-            kind: redirected ? 'redirect' : 'unreachable',
+            kind: 'unreachable',
             error: msg.slice(0, 120),
         };
+    } finally {
+        if (dispatcher) {
+            await dispatcher.close().catch(() => undefined);
+        }
     }
 }
 

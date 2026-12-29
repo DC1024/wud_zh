@@ -1,9 +1,14 @@
 // @ts-nocheck
 import Hub from './Hub';
+import { HttpError, httpRequest } from '../../../http/client';
 import { testRegistryProvider } from '../RegistryTestHelper';
 
-// Mock axios
-jest.mock('axios', () => jest.fn());
+jest.mock('../../../http/client', () => {
+    const actual = jest.requireActual('../../../http/client');
+    return { ...actual, httpRequest: jest.fn() };
+});
+
+const mockedHttpRequest = httpRequest as unknown as jest.Mock;
 
 describe('Docker Hub Registry tests', () => {
     let hub;
@@ -88,8 +93,7 @@ describe('Docker Hub Registry tests', () => {
     });
 
     test('should authenticate with credentials', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockResolvedValue({ data: { token: 'auth-token' } });
+        httpRequest.mockResolvedValue({ data: { token: 'auth-token' } });
 
         hub.getAuthCredentials = jest.fn().mockReturnValue('base64credentials');
 
@@ -98,7 +102,7 @@ describe('Docker Hub Registry tests', () => {
 
         const result = await hub.authenticate(image, requestOptions);
 
-        expect(axios).toHaveBeenCalledWith({
+        expect(httpRequest).toHaveBeenCalledWith({
             method: 'GET',
             url: 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull&grant_type=password',
             headers: {
@@ -111,8 +115,7 @@ describe('Docker Hub Registry tests', () => {
     });
 
     test('should authenticate without credentials', async () => {
-        const { default: axios } = await import('axios');
-        axios.mockResolvedValue({ data: { token: 'public-token' } });
+        httpRequest.mockResolvedValue({ data: { token: 'public-token' } });
 
         hub.getAuthCredentials = jest.fn().mockReturnValue(null);
 
@@ -121,7 +124,7 @@ describe('Docker Hub Registry tests', () => {
 
         const result = await hub.authenticate(image, requestOptions);
 
-        expect(axios).toHaveBeenCalledWith({
+        expect(httpRequest).toHaveBeenCalledWith({
             method: 'GET',
             url: 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull&grant_type=password',
             headers: {
@@ -133,9 +136,7 @@ describe('Docker Hub Registry tests', () => {
     });
 
     test('should authenticate with proxy configured', async () => {
-        const { default: axios } = await import('axios');
-        const { HttpsProxyAgent } = await import('https-proxy-agent');
-        axios.mockResolvedValue({ data: { token: 'proxy-token' } });
+        httpRequest.mockResolvedValue({ data: { token: 'proxy-token' } });
 
         hub.configuration.proxy = 'http://hub-proxy:3128';
         hub.getAuthCredentials = jest.fn().mockReturnValue(null);
@@ -145,12 +146,11 @@ describe('Docker Hub Registry tests', () => {
 
         const result = await hub.authenticate(image, requestOptions);
 
-        expect(axios).toHaveBeenCalledWith(
+        expect(httpRequest).toHaveBeenCalledWith(
             expect.objectContaining({
                 method: 'GET',
                 url: 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull&grant_type=password',
-                httpsAgent: expect.any(HttpsProxyAgent),
-                proxy: false,
+                proxy: 'http://hub-proxy:3128',
             }),
         );
         expect(result.headers.Authorization).toBe('Bearer proxy-token');
@@ -283,11 +283,27 @@ describe('Docker Hub Registry tests', () => {
     });
 
     describe('mirror configuration', () => {
+        const httpError = (status: number, www?: string) =>
+            new HttpError({
+                status,
+                statusText: status === 401 ? 'Unauthorized' : 'Error',
+                headers: new Headers(
+                    www ? { 'www-authenticate': www } : undefined,
+                ),
+                data: undefined,
+                url: 'https://mirror.example.com/v2/',
+            });
+
+        const ok = (data?: unknown) => ({
+            status: 200,
+            headers: new Headers(),
+            ...(data !== undefined ? { data } : {}),
+        });
+
         test('should auto-discover a custom mirror without authurl (probe /v2/, no Bearer realm => anonymous)', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
             // Anonymous mirror: /v2/ returns no WWW-Authenticate header.
-            axios.mockResolvedValue({ headers: {} });
+            mockedHttpRequest.mockResolvedValue(ok());
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -307,7 +323,7 @@ describe('Docker Hub Registry tests', () => {
             const result = await mirror.authenticate(image, requestOptions);
 
             // The mirror was probed for its Bearer realm (200 => no challenge).
-            expect(axios).toHaveBeenCalledWith(
+            expect(mockedHttpRequest).toHaveBeenCalledWith(
                 expect.objectContaining({
                     method: 'GET',
                     url: 'https://docker.1panel.live/v2/',
@@ -319,22 +335,18 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should auto-discover a Bearer token from a mirror advertising a realm', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
             // First call = /v2/ probe challenged with 401 + the Bearer realm
             // (the OCI auth flow expects a 401, not a 200 with a header).
             // Second call = token exchange returning the pull token.
-            axios
-                .mockRejectedValueOnce({
-                    response: {
-                        status: 401,
-                        headers: {
-                            'www-authenticate':
-                                'Bearer realm="https://m.daocloud.io/auth/token",service="docker.m.daocloud.io"',
-                        },
-                    },
-                })
-                .mockResolvedValueOnce({ data: { token: 'daocloud-token' } });
+            mockedHttpRequest
+                .mockRejectedValueOnce(
+                    httpError(
+                        401,
+                        'Bearer realm="https://m.daocloud.io/auth/token",service="docker.m.daocloud.io"',
+                    ),
+                )
+                .mockResolvedValueOnce(ok({ token: 'daocloud-token' }));
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -348,7 +360,7 @@ describe('Docker Hub Registry tests', () => {
 
             const result = await mirror.authenticate(image, requestOptions);
 
-            expect(axios).toHaveBeenNthCalledWith(
+            expect(mockedHttpRequest).toHaveBeenNthCalledWith(
                 1,
                 expect.objectContaining({
                     method: 'GET',
@@ -356,7 +368,7 @@ describe('Docker Hub Registry tests', () => {
                     timeout: expect.any(Number),
                 }),
             );
-            expect(axios).toHaveBeenNthCalledWith(
+            expect(mockedHttpRequest).toHaveBeenNthCalledWith(
                 2,
                 expect.objectContaining({
                     method: 'GET',
@@ -370,9 +382,8 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should fetch a token from the configured authurl/service for an authenticated mirror', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
-            axios.mockResolvedValue({ data: { token: 'mirror-token' } });
+            mockedHttpRequest.mockReset();
+            mockedHttpRequest.mockResolvedValue(ok({ token: 'mirror-token' }));
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -390,7 +401,7 @@ describe('Docker Hub Registry tests', () => {
 
             const result = await mirror.authenticate(image, requestOptions);
 
-            expect(axios).toHaveBeenCalledWith({
+            expect(mockedHttpRequest).toHaveBeenCalledWith({
                 method: 'GET',
                 url: 'https://docker.1panel.live/token?service=docker.1panel.live&scope=repository:library/nginx:pull&grant_type=password',
                 headers: {
@@ -416,17 +427,14 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should fail over to the next mirror when the first one fails', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
             // Mirror 1: anonymous /v2/ probe succeeds (no realm) but the
             // manifest call fails with 401. Mirror 2: succeeds.
-            axios
-                .mockResolvedValueOnce({ headers: {} }) // probe mirror1 /v2/
-                .mockRejectedValueOnce({ response: { status: 401 } }) // mirror1 manifest
-                .mockResolvedValueOnce({ headers: {} }) // probe mirror2 /v2/
-                .mockResolvedValueOnce({
-                    data: { name: 'nginx', tags: ['latest'] },
-                }); // mirror2 manifest
+            mockedHttpRequest
+                .mockResolvedValueOnce(ok()) // probe mirror1 /v2/
+                .mockRejectedValueOnce(httpError(401)) // mirror1 manifest
+                .mockResolvedValueOnce(ok()) // probe mirror2 /v2/
+                .mockResolvedValueOnce(ok({ name: 'nginx', tags: ['latest'] })); // mirror2 manifest
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -442,19 +450,19 @@ describe('Docker Hub Registry tests', () => {
             const tags = await mirror.getTags(image);
 
             expect(tags).toEqual(['latest']);
-            // 4 axios calls total: probe1 + fail1 + probe2 + ok2.
-            expect(axios).toHaveBeenCalledTimes(4);
+            // 4 httpRequest calls total: probe1 + fail1 + probe2 + ok2.
+            expect(mockedHttpRequest).toHaveBeenCalledTimes(4);
             // The second attempt must authenticate against the second mirror
             // (the mirror travels through AsyncLocalStorage, not through
             // `configuration.url`).
-            expect(axios).toHaveBeenNthCalledWith(
+            expect(mockedHttpRequest).toHaveBeenNthCalledWith(
                 3,
                 expect.objectContaining({
                     url: 'https://good.example.com/v2/',
                 }),
             );
             // The second manifest call targeted the good mirror.
-            expect(axios).toHaveBeenNthCalledWith(
+            expect(mockedHttpRequest).toHaveBeenNthCalledWith(
                 4,
                 expect.objectContaining({
                     url: 'https://good.example.com/v2/library/nginx/tags/list?n=1000',
@@ -463,10 +471,12 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should re-throw when every mirror fails', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
-            axios.mockResolvedValue({ headers: {} }); // every probe anonymous
-            axios.mockRejectedValue({ response: { status: 404 } }); // every manifest 404
+            mockedHttpRequest.mockReset();
+            mockedHttpRequest
+                .mockResolvedValueOnce(ok()) // probe mirror1 anonymous
+                .mockRejectedValueOnce(httpError(404)) // mirror1 manifest
+                .mockResolvedValueOnce(ok()) // probe mirror2 anonymous
+                .mockRejectedValueOnce(httpError(404)); // mirror2 manifest
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -481,18 +491,15 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should never send Hub credentials to a realm advertised by a mirror', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
-            axios.mockRejectedValueOnce({
-                response: {
-                    status: 401,
-                    headers: {
-                        'www-authenticate':
-                            'Bearer realm="https://mirror.example.com/token",service="mirror.example.com"',
-                    },
-                },
-            });
-            axios.mockResolvedValueOnce({ data: { token: 'anon-token' } });
+            mockedHttpRequest.mockReset();
+            mockedHttpRequest
+                .mockRejectedValueOnce(
+                    httpError(
+                        401,
+                        'Bearer realm="https://mirror.example.com/token",service="mirror.example.com"',
+                    ),
+                )
+                .mockResolvedValueOnce(ok({ token: 'anon-token' }));
 
             const mirror = new Hub();
             await mirror.register('registry', 'hub', 'test', {
@@ -509,7 +516,7 @@ describe('Docker Hub Registry tests', () => {
                 { headers: {} },
             );
 
-            const tokenRequest = axios.mock.calls[1][0];
+            const tokenRequest = mockedHttpRequest.mock.calls[1][0];
             expect(tokenRequest.url).toContain(
                 'https://mirror.example.com/token',
             );
@@ -518,25 +525,19 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should request one token per image scope instead of reusing it across images', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
             const requestedScopes = [];
-            axios.mockImplementation(async (config) => {
+            mockedHttpRequest.mockImplementation(async (config) => {
                 const url = String(config.url);
                 if (url.endsWith('/v2/')) {
-                    throw {
-                        response: {
-                            status: 401,
-                            headers: {
-                                'www-authenticate':
-                                    'Bearer realm="https://auth.example.com/token",service="mirror.example.com"',
-                            },
-                        },
-                    };
+                    throw httpError(
+                        401,
+                        'Bearer realm="https://auth.example.com/token",service="mirror.example.com"',
+                    );
                 }
                 const scope = new URL(url).searchParams.get('scope');
                 requestedScopes.push(scope);
-                return { data: { token: `token-for-${scope}` } };
+                return ok({ token: `token-for-${scope}` });
             });
 
             const mirror = new Hub();
@@ -569,21 +570,20 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should keep normalizing images against the configured mirror during a failover', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
 
             let release;
-            axios.mockImplementation((config) => {
+            mockedHttpRequest.mockImplementation((config) => {
                 const url = String(config.url);
                 if (url === 'https://bad.example.com/v2/') {
-                    return Promise.resolve({ headers: {} });
+                    return Promise.resolve(ok());
                 }
                 if (url === 'https://good.example.com/v2/') {
                     return new Promise((resolve) => {
-                        release = () => resolve({ headers: {} });
+                        release = () => resolve(ok());
                     });
                 }
-                return Promise.reject({ response: { status: 404 } });
+                return Promise.reject(httpError(404));
             });
 
             const mirror = new Hub();
@@ -618,8 +618,7 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should not mutate its configuration when concurrent calls fail over', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
+            mockedHttpRequest.mockReset();
 
             // Both calls fail over to the second mirror and park on its probe,
             // so they are genuinely interleaved while the provider is in the
@@ -628,14 +627,14 @@ describe('Docker Hub Registry tests', () => {
             // `getImageFullName()` uses to build the reference handed to
             // `docker pull`, so any write here is visible to the next scan.
             const parked = [];
-            axios.mockImplementation((config) => {
+            mockedHttpRequest.mockImplementation((config) => {
                 const url = String(config.url);
                 if (url === 'https://bad.example.com/v2/') {
-                    return Promise.resolve({ headers: {} });
+                    return Promise.resolve(ok());
                 }
                 if (url === 'https://good.example.com/v2/') {
                     return new Promise((resolve) => {
-                        parked.push(() => resolve({ headers: {} }));
+                        parked.push(() => resolve(ok()));
                     });
                 }
                 if (url.startsWith('https://bad.example.com/v2/')) {
@@ -644,17 +643,12 @@ describe('Docker Hub Registry tests', () => {
                     // `configuration.url`) before the second one does.
                     if (url.includes('/library/redis/')) {
                         return new Promise((resolve, reject) => {
-                            setTimeout(
-                                () => reject({ response: { status: 404 } }),
-                                10,
-                            );
+                            setTimeout(() => reject(httpError(404)), 10);
                         });
                     }
-                    return Promise.reject({ response: { status: 404 } });
+                    return Promise.reject(httpError(404));
                 }
-                return Promise.resolve({
-                    data: { name: 'nginx', tags: ['latest'] },
-                });
+                return Promise.resolve(ok({ name: 'nginx', tags: ['latest'] }));
             });
 
             const mirror = new Hub();
@@ -694,12 +688,11 @@ describe('Docker Hub Registry tests', () => {
         });
 
         test('should rewrite the request URL for each mirror from its own base', async () => {
-            const { default: axios } = await import('axios');
-            axios.mockClear();
-            axios.mockImplementation((config) =>
+            mockedHttpRequest.mockReset();
+            mockedHttpRequest.mockImplementation((config) =>
                 String(config.url).endsWith('/v2/')
-                    ? Promise.resolve({ headers: {} })
-                    : Promise.reject({ response: { status: 404 } }),
+                    ? Promise.resolve(ok())
+                    : Promise.reject(httpError(404)),
             );
 
             const mirror = new Hub();
@@ -715,12 +708,12 @@ describe('Docker Hub Registry tests', () => {
 
             await expect(mirror.getTags(image)).rejects.toBeDefined();
 
-            expect(axios).toHaveBeenCalledWith(
+            expect(mockedHttpRequest).toHaveBeenCalledWith(
                 expect.objectContaining({
                     url: 'https://bad.example.com/v2/library/nginx/tags/list?n=1000',
                 }),
             );
-            expect(axios).toHaveBeenCalledWith(
+            expect(mockedHttpRequest).toHaveBeenCalledWith(
                 expect.objectContaining({
                     url: 'https://good.example.com/v2/library/nginx/tags/list?n=1000',
                 }),

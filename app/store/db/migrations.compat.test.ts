@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { runMigrations, migrations } from './migrations';
 
 // Regression cover for the fork-vs-upstream migration id collision.
@@ -16,18 +16,18 @@ const FORK_ID = 9005;
 const LEGACY_ID = 5;
 
 function freshDb() {
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON');
     return db;
 }
 
-function journal(db: Database.Database) {
+function journal(db: DatabaseSync) {
     return db
         .prepare('SELECT id, name FROM __wud_migrations ORDER BY id')
         .all() as { id: number; name: string }[];
 }
 
-function tables(db: Database.Database) {
+function tables(db: DatabaseSync) {
     return (
         db
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -35,7 +35,7 @@ function tables(db: Database.Database) {
     ).map((r) => r.name);
 }
 
-function watchRows(db: Database.Database) {
+function watchRows(db: DatabaseSync) {
     return db
         .prepare(
             'SELECT watcher, name, watched FROM watched_containers ORDER BY watcher, name',
@@ -74,10 +74,11 @@ describe('fork migration id isolation', () => {
         // Upstream now occupies 0..11 (0007_image_upstream and
         // 0008_user_oidc_identity landed in 9.10.0, 0009_result_preloaded and
         // 0010_cooldown_from_detection in the post-9.10.1 batch, and
-        // 0011_container_delay_semver in the 9.11.0 batch); keep this
-        // list in sync when upstream adds ids.
+        // 0011_container_delay_semver in the 9.11.0 batch, and
+        // 0012_container_delay_strategy / 0013_image_and_result_revision in the
+        // 9.12.0 batch); keep this list in sync when upstream adds ids.
         expect(upstreamRange.map((m) => m.id)).toEqual([
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
         ]);
     });
 
@@ -144,10 +145,10 @@ describe('upgrade from a legacy fork database', () => {
     test('leaves an upstream row on id 5 alone when one already exists', () => {
         const db = freshDb();
         runMigrations(db);
-        // Upstream owns ids 5..11 out of the box; add an unrelated higher row
-        // too. Use id 12 so it cannot collide with upstream's real migrations.
+        // Upstream owns ids 5..13 out of the box; add an unrelated higher row
+        // too. Use id 14 so it cannot collide with upstream's real migrations.
         db.prepare(
-            "INSERT INTO __wud_migrations (id, name) VALUES (12, '0012_upstream_other')",
+            "INSERT INTO __wud_migrations (id, name) VALUES (14, '0014_upstream_other')",
         ).run();
 
         runMigrations(db);
@@ -158,7 +159,7 @@ describe('upgrade from a legacy fork database', () => {
             '0005_image_and_result_version',
         );
         // Unrelated rows are never touched.
-        expect(rows.find((r) => r.id === 12)?.name).toBe('0012_upstream_other');
+        expect(rows.find((r) => r.id === 14)?.name).toBe('0014_upstream_other');
         // Our fork migration lives under its own id.
         expect(rows.find((r) => r.id === FORK_ID)?.name).toBe(
             '9005_watched_containers',

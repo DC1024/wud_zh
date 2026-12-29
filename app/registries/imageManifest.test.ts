@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
-import axios from 'axios';
+import { httpRequest } from '../http/client';
 import { ContainerImage, ContainerResult, validate } from '../model/container';
 import { getImageVersion } from '../model/versionSource';
 import Trigger from '../triggers/providers/Trigger';
 import { getState } from '../registry';
+import { Docker } from '../watchers/providers/docker/Docker';
+import { resolveLocalManifestDigest } from '../watchers/localManifestDigest';
 import { Kubernetes } from '../watchers/providers/kubernetes/Kubernetes';
 import { Nomad } from '../watchers/providers/nomad/Nomad';
 import { Swarm } from '../watchers/providers/swarm/Swarm';
@@ -19,7 +21,10 @@ import {
     readRegistryJson,
 } from './imageManifest';
 
-jest.mock('axios');
+jest.mock('../http/client', () => {
+    const actual = jest.requireActual('../http/client');
+    return { ...actual, httpRequest: jest.fn() };
+});
 jest.mock('@kubernetes/client-node', () => ({}));
 jest.mock('../registry', () => ({ getState: jest.fn() }));
 jest.mock('../store/container');
@@ -28,7 +33,7 @@ jest.mock('../prometheus/registry', () => ({
 }));
 
 const registry = new Registry();
-const request = jest.mocked(axios);
+const request = jest.mocked(httpRequest);
 const platform = { os: 'linux', architecture: 'amd64' };
 const image: ContainerImage = {
     ...platform,
@@ -73,6 +78,7 @@ function digest(data: Buffer) {
 }
 function response(data: Buffer, hash = digest(data)) {
     request.mockResolvedValueOnce({
+        status: 200,
         data,
         headers: { 'docker-content-digest': hash },
     });
@@ -131,8 +137,8 @@ test('bind the selected setting to GET and HEAD and reuse the single-platform co
         3,
         expect.objectContaining({
             url: `${image.registry.url}/${image.name}/blobs/${descriptor.digest}`,
-            responseType: 'arraybuffer',
-            maxContentLength: CONFIG_LIMIT,
+            responseType: 'buffer',
+            maxBytes: CONFIG_LIMIT,
         }),
     );
 });
@@ -140,6 +146,7 @@ test('bind the selected setting to GET and HEAD and reuse the single-platform co
 test('use the HTTP manifest type when omitted from the body', async () => {
     const data = json({ ...manifest, mediaType: undefined });
     request.mockResolvedValueOnce({
+        status: 200,
         data,
         headers: {
             'content-type': mediaType,
@@ -176,7 +183,7 @@ test('fetch an exact child once and read a static label', async () => {
         3,
         expect.objectContaining({
             url: `${image.registry.url}/${image.name}/manifests/${digest(raw)}`,
-            maxContentLength: MANIFEST_LIMIT,
+            maxBytes: MANIFEST_LIMIT,
         }),
     );
 });
@@ -222,17 +229,40 @@ test.each([
 test('reject a tag race or changed pinned root without fetching a blob', async () => {
     response(raw);
     response(blob);
-    expect((await candidate()).version).toBeUndefined();
+    await expect(candidate()).rejects.toThrow(/HEAD digest does not match/);
     expect(request).toHaveBeenCalledTimes(2);
+
     response(raw);
-    response(raw);
-    const pinned = await registry.getImageManifestDigest(
-        image,
-        digest(blob),
-        true,
-    );
-    expect(pinned.versionTarget).toBeUndefined();
+    await expect(
+        registry.getImageManifestDigest(image, digest(blob), true),
+    ).rejects.toThrow(/requested digest does not match/);
+    expect(request).toHaveBeenCalledTimes(3);
 });
+
+test.each(['sha256', 'sha512'] as const)(
+    'selected digest comparisons keep the verifiable HEAD route (%s)',
+    async (headAlgorithm) => {
+        const other = headAlgorithm === 'sha256' ? 'sha512' : 'sha256';
+        const hash = (algorithm: 'sha256' | 'sha512') =>
+            algorithm + ':' + createHash(algorithm).update(raw).digest('hex');
+        response(raw, hash(other));
+        response(raw, hash(headAlgorithm));
+        const result = await registry.getImageManifestDigest(
+            { ...image, digest: { watch: true, repo: hash(other) } },
+            undefined,
+            true,
+            { compareInstalled: true },
+        );
+        expect(result).toMatchObject({
+            digest: hash(headAlgorithm),
+            configDigest: descriptor.digest,
+            installedManifestMatch: true,
+        });
+        expect(request).toHaveBeenCalledTimes(2);
+        // Keep the existing stricter SHA256-only versionTarget checks unchanged.
+        expect(result.versionTarget).toBeUndefined();
+    },
+);
 
 test('reject a wrong platform even when all bytes match', async () => {
     const data = json({ ...platform, architecture: 'arm64', config });
@@ -307,6 +337,130 @@ test('do not expose response bytes or error details', async () => {
         'Registry image metadata unavailable',
     );
 });
+
+test('a failed local lookup preserves a tag candidate, its build date and cooldown', async () => {
+    const provider = new Registry();
+    const container = current('tag:semver');
+    container.image.digest.repo = digest(blob);
+    container.delay = '1d';
+    container.delayFrom = 'created';
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse(created));
+    response(raw);
+    response(raw);
+    const remote = await provider.getImageManifestDigest(
+        image,
+        undefined,
+        true,
+    );
+    container.result = { tag: '2.1.0', digest: remote.digest };
+    request.mockRejectedValueOnce({ response: { status: 503 } });
+    response(blob);
+    request.mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        data: { name: image.name, tags: ['2.1.0'] },
+    });
+    request.mockResolvedValueOnce({
+        status: 200,
+        headers: { 'docker-content-digest': digest(raw) },
+    });
+    const local = await resolveLocalManifestDigest(
+        provider,
+        container,
+        image,
+        remote,
+        container.result,
+        container.result.tag,
+        provider.log,
+        true,
+    );
+    expect(local.resolved).toBe(false);
+    expect(container.image.version).toBeUndefined();
+    expect(container.result).toMatchObject({
+        tag: '2.1.0',
+        version: '2.1.0',
+        created,
+    });
+    expect(container.isCoolingDown).toBe(true);
+    expect(request).toHaveBeenCalledTimes(6);
+});
+
+test.each([Docker, Kubernetes, Nomad, Swarm])(
+    '%p resolves both aliases in one scan and uses the native update threshold',
+    async (Watcher) => {
+        const watcher = new Watcher();
+        const provider = new Registry();
+        jest.spyOn(provider, 'getId').mockReturnValue('hub');
+        jest.spyOn(provider, 'match').mockReturnValue(true);
+        jest.spyOn(provider, 'normalizeImage').mockImplementation((input) => ({
+            ...input,
+            registry: image.registry,
+        }));
+        jest.spyOn(provider, 'shouldWatchDigest').mockReturnValue(true);
+        jest.mocked(getState).mockReturnValue({
+            registry: { hub: provider },
+            trigger: {},
+            watcher: {},
+            authentication: {},
+        });
+        const localConfig = digest(json({ ...platform, config: {} }));
+        const pinned = json({
+            ...manifest,
+            config: { ...descriptor, digest: localConfig },
+        });
+        const container = current('tag:semver');
+        container.image.id =
+            watcher instanceof Docker
+                ? digest(pinned)
+                : 'registry.example/library/example@' + digest(pinned);
+        container.image.digest = {
+            watch: true,
+            repo: digest(pinned),
+            value: digest(pinned),
+        };
+        container.image.version = '9.9.9';
+        container.excludeTags = '^v?2';
+        response(raw);
+        response(raw);
+        response(pinned);
+        response(pinned);
+        response(blob);
+        request.mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: { name: image.name, tags: ['2.0.0', 'v2.1.0'] },
+        });
+        for (const bytes of [raw, pinned]) {
+            request.mockResolvedValueOnce({
+                status: 200,
+                headers: { 'docker-content-digest': digest(bytes) },
+            });
+        }
+        container.result = await watcher.findNewVersion(container, watcher.log);
+        expect(request).toHaveBeenCalledTimes(8);
+        expect(container.image.version).toBe('2.0.0');
+        expect(container.result).toMatchObject({
+            tag: 'latest',
+            digest: digest(raw),
+            version: '2.1.0',
+            created,
+        });
+        expect(container.updateAvailable).toBe(true);
+        expect(container.updateKind.semverDiff).toBe('minor');
+        expect(Trigger.isThresholdReached(container, 'minor-only')).toBe(true);
+        expect(Trigger.isThresholdReached(container, 'patch-only')).toBe(false);
+        expect(
+            container.resultChanged({
+                ...container,
+                result: { ...container.result, version: '3.0.0' },
+            }),
+        ).toBe(false);
+        container.image.digest = { watch: true };
+        await watcher.findNewVersion(container, watcher.log);
+        expect(container.image.version).toBeUndefined();
+        expect(request).toHaveBeenCalledTimes(8);
+    },
+);
 
 test.each([Kubernetes, Nomad, Swarm])(
     '%p verifies a pinned platform manifest and never resolves an installed tag',

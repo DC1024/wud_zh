@@ -1,12 +1,8 @@
 import fs from 'fs';
-import https from 'https';
-import Joi from 'joi';
-import JoiCronExpression from 'joi-cron-expression';
-const joi = JoiCronExpression(Joi);
 import cron from 'node-cron';
-import axios, { AxiosInstance } from 'axios';
-import { setupAxiosProxy } from '../../../http/proxy';
-import parse from 'parse-docker-image-name';
+import { cronExpressionSchema } from '../../cron';
+import { HttpResponse, HttpTlsOptions, httpGet } from '../../../http/client';
+import parse from '../../../model/imageRef';
 import { Logger } from 'pino';
 import {
     parse as parseSemver,
@@ -58,6 +54,8 @@ import {
     wudWatchDelayMajorCanonical,
     wudWatchDelayFrom,
     wudWatchDelayFromCanonical,
+    wudWatchDelayStrategy,
+    wudWatchDelayStrategyCanonical,
     getMetaValue,
 } from './annotation';
 import * as storeContainer from '../../../store/container';
@@ -73,14 +71,11 @@ import {
     resolveRegistry,
     isRegistryRegistered,
 } from '../../../registries/registryProvider';
-import {
-    resolveCandidateTag,
-    resolveUpdateCandidatesByKind,
-    isNonContainerArtifactError,
-} from '../../../registries/Registry';
+import { isNonContainerArtifactError } from '../../../registries/Registry';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
 import Watcher, { createDelayConfigurationSchema } from '../../Watcher';
-import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveCandidateUpdate } from '../../candidateResolution';
+import { prepareVersionSource, resolveDigestConfig } from '../../imageConfig';
 import { resolveLocalManifestDigest } from '../../localManifestDigest';
 import {
     wudVersionSource,
@@ -108,6 +103,8 @@ export interface NomadWatcherConfiguration extends ComponentConfiguration {
     delayminor?: string;
     delaymajor?: string;
     delayfrom?: string;
+    delaystrategy?: string;
+    delaymaxcandidates?: number;
 }
 
 export interface NomadJobSummary {
@@ -272,18 +269,22 @@ function pruneOldContainers(
  * Watches Nomad jobs and task groups running container images (Docker, Podman)
  * and reports update availability using the WUD pipeline.
  */
+export interface NomadApiClient {
+    get<T = unknown>(url: string): Promise<HttpResponse<T>>;
+}
+
 export class Nomad extends Watcher {
     public configuration: NomadWatcherConfiguration =
         {} as NomadWatcherConfiguration;
 
-    public apiClient!: AxiosInstance;
+    public apiClient!: NomadApiClient;
     public watchCron: any;
     public watchCronTimeout: any;
 
     // ─── Configuration Schema ─────────────────────────────────────────────────
 
     getConfigurationSchema() {
-        return joi.object().keys({
+        return this.joi.object().keys({
             /** Nomad HTTP API URL. */
             url: this.joi
                 .string()
@@ -297,7 +298,7 @@ export class Nomad extends Watcher {
             namespace: this.joi.string().default('*'),
 
             /** Cron schedule for periodic polling. */
-            cron: joi.string().cron().default('0 * * * *'),
+            cron: cronExpressionSchema().default('0 * * * *'),
 
             /** Random jitter in ms applied to the cron schedule. */
             jitter: this.joi.number().integer().min(0).default(60000),
@@ -368,13 +369,13 @@ export class Nomad extends Watcher {
     }
 
     initApiClient() {
-        let httpsAgent: https.Agent | undefined;
+        let tls: HttpTlsOptions | undefined;
         if (
             this.configuration.cafile ||
             this.configuration.certfile ||
             this.configuration.keyfile
         ) {
-            httpsAgent = new https.Agent({
+            tls = {
                 ca: this.configuration.cafile
                     ? fs.readFileSync(this.configuration.cafile)
                     : undefined,
@@ -385,7 +386,7 @@ export class Nomad extends Watcher {
                     ? fs.readFileSync(this.configuration.keyfile)
                     : undefined,
                 rejectUnauthorized: true,
-            });
+            };
         }
 
         const headers: Record<string, string> = {};
@@ -393,13 +394,16 @@ export class Nomad extends Watcher {
             headers['X-Nomad-Token'] = this.configuration.token;
         }
 
-        this.apiClient = axios.create({
-            baseURL: this.configuration.url.replace(/\/$/, ''),
-            headers,
-            httpsAgent,
-            timeout: 10000,
-        });
-        setupAxiosProxy(this.apiClient);
+        const baseURL = this.configuration.url.replace(/\/$/, '');
+        this.apiClient = {
+            get: <T = unknown>(url: string) =>
+                httpGet<T>(url, {
+                    baseURL,
+                    headers,
+                    tls,
+                    timeout: 10000,
+                }),
+        };
     }
 
     async deregisterComponent() {
@@ -478,7 +482,7 @@ export class Nomad extends Watcher {
             );
         } catch (e: any) {
             logContainer.warn(`Error when processing (${e.message})`);
-            logContainer.debug(e);
+            logContainer.debug(this.errorForRegistryLog(e));
             containerWithResult.error = { message: e.message };
         }
 
@@ -670,31 +674,41 @@ export class Nomad extends Watcher {
         const stack =
             getMeta(wudStack, wudStackCanonical) ??
             (namespace !== 'default' ? namespace : job.Name);
-        const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
-            this.resolveContainerDelays(
-                {
-                    delay:
-                        getMeta(wudWatchDelay, wudWatchDelayCanonical) ||
-                        getMeta(wudTagDelay, wudTagDelayCanonical),
-                    delayPatch: getMeta(
-                        wudWatchDelayPatch,
-                        wudWatchDelayPatchCanonical,
-                    ),
-                    delayMinor: getMeta(
-                        wudWatchDelayMinor,
-                        wudWatchDelayMinorCanonical,
-                    ),
-                    delayMajor: getMeta(
-                        wudWatchDelayMajor,
-                        wudWatchDelayMajorCanonical,
-                    ),
-                    delayFrom: getMeta(
-                        wudWatchDelayFrom,
-                        wudWatchDelayFromCanonical,
-                    ),
-                },
-                this.configuration,
-            );
+        const {
+            delay,
+            delayPatch,
+            delayMinor,
+            delayMajor,
+            delayFrom,
+            delayStrategy,
+        } = this.resolveContainerDelays(
+            {
+                delay:
+                    getMeta(wudWatchDelay, wudWatchDelayCanonical) ||
+                    getMeta(wudTagDelay, wudTagDelayCanonical),
+                delayPatch: getMeta(
+                    wudWatchDelayPatch,
+                    wudWatchDelayPatchCanonical,
+                ),
+                delayMinor: getMeta(
+                    wudWatchDelayMinor,
+                    wudWatchDelayMinorCanonical,
+                ),
+                delayMajor: getMeta(
+                    wudWatchDelayMajor,
+                    wudWatchDelayMajorCanonical,
+                ),
+                delayFrom: getMeta(
+                    wudWatchDelayFrom,
+                    wudWatchDelayFromCanonical,
+                ),
+                delayStrategy: getMeta(
+                    wudWatchDelayStrategy,
+                    wudWatchDelayStrategyCanonical,
+                ),
+            },
+            this.configuration,
+        );
 
         const containerId = buildContainerId(
             namespace,
@@ -798,6 +812,10 @@ export class Nomad extends Watcher {
                     containerInStore.delayFrom = delayFrom;
                     isUpdated = true;
                 }
+                if (containerInStore.delayStrategy !== delayStrategy) {
+                    containerInStore.delayStrategy = delayStrategy;
+                    isUpdated = true;
+                }
 
                 if (isUpdated) {
                     storeContainer.updateContainer(containerInStore);
@@ -873,6 +891,7 @@ export class Nomad extends Watcher {
             delayMinor,
             delayMajor,
             delayFrom,
+            delayStrategy,
             image: {
                 id: imageName,
                 registry: {
@@ -910,6 +929,10 @@ export class Nomad extends Watcher {
     // ─── Version lookup & Tag filtering ───────────────────────────────────────
 
     async findNewVersion(container: Container, logContainer: any) {
+        const selectVersion =
+            prepareVersionSource(container) !== undefined
+                ? 'single-platform'
+                : false;
         let registryProvider;
         try {
             registryProvider = getRegistry(container.image.registry.name);
@@ -957,51 +980,16 @@ export class Nomad extends Watcher {
             logContainer,
         );
 
-        const selectVersion =
-            container.labels?.[wudVersionSource] !== undefined
-                ? 'single-platform'
-                : false;
         const { tag: candidateTag, remoteDigest: candidateRemoteDigest } =
-            await resolveCandidateTag(
-                registryProvider,
-                container.image,
-                tagsCandidates,
-                logContainer,
-                selectVersion,
-            );
-
-        // Keep the best candidate per semver kind (major / minor / patch)
-        if (candidateTag && container.image.tag.semver) {
-            const candidatesByKind = await resolveUpdateCandidatesByKind(
+            await resolveCandidateUpdate({
                 registryProvider,
                 container,
                 tagsCandidates,
-                candidateTag,
-                logContainer,
-            );
-            if (Object.keys(candidatesByKind).length > 0) {
-                result.candidates = candidatesByKind;
-            }
-        }
-
-        if (candidateTag) {
-            result.tag = candidateTag;
-            if (candidateRemoteDigest?.digest) {
-                result.digest = candidateRemoteDigest.digest;
-                result.created = candidateRemoteDigest.created;
-                if (candidateRemoteDigest.indexDigest) {
-                    result.indexDigest = candidateRemoteDigest.indexDigest;
-                }
-            }
-            await resolveCandidateConfig({
-                registryProvider,
-                container,
-                candidateTag,
-                candidateRemoteDigest,
                 result,
                 logContainer,
+                selectVersion,
+                maxCandidates: this.configuration.delaymaxcandidates,
             });
-        }
 
         if (watchDigest && container.image.digest.repo) {
             const imageToGetDigestFrom = JSON.parse(
@@ -1018,6 +1006,7 @@ export class Nomad extends Watcher {
                             imageToGetDigestFrom,
                             undefined,
                             selectVersion,
+                            { compareInstalled: !candidateTag },
                         );
                 } catch (e: any) {
                     if (isNonContainerArtifactError(e)) {
@@ -1274,14 +1263,15 @@ export class Nomad extends Watcher {
 
     async getClusterArchitecture(): Promise<string> {
         try {
-            const response = await this.apiClient.get('/v1/nodes');
+            const response =
+                await this.apiClient.get<Array<{ ID?: string }>>('/v1/nodes');
             const nodes = response.data || [];
             if (Array.isArray(nodes) && nodes.length > 0) {
                 const firstNodeId = nodes[0].ID;
                 if (firstNodeId) {
-                    const nodeDetails = await this.apiClient.get(
-                        `/v1/node/${encodeURIComponent(firstNodeId)}`,
-                    );
+                    const nodeDetails = await this.apiClient.get<{
+                        Attributes?: Record<string, string>;
+                    }>(`/v1/node/${encodeURIComponent(firstNodeId)}`);
                     const arch = nodeDetails.data?.Attributes?.['kernel.arch'];
                     if (arch) {
                         if (arch === 'x86_64' || arch === 'amd64')

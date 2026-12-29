@@ -1,4 +1,4 @@
-import { AxiosRequestConfig } from 'axios';
+import { HttpRequestOptions } from '../../../http/client';
 import DockerRegistryV2 from '../../DockerRegistryV2';
 import { ContainerImage } from '../../../model/container';
 import { AnySchema } from 'joi';
@@ -6,28 +6,15 @@ import { AnySchema } from 'joi';
 /**
  * Alibaba Cloud Container Registry (ACR / Aliyun) integration.
  *
- * ACR requires a Bearer token for every registry API call, and the token
- * endpoint is advertised by the registry itself through the `WWW-Authenticate`
- * header, e.g.
+ * ACR advertises its Bearer token endpoint through the `WWW-Authenticate`
+ * header (e.g. `Bearer realm="https://dockerauth.cn-hangzhou.aliyuncs.com/auth"`).
+ * The handshake and token cache live in `DockerRegistryV2.getBearerToken`, so
+ * this provider only derives the registry API base from the image and wires the
+ * result into the request options. Any failure degrades to `super.authenticate`
+ * (Basic or unauthenticated) instead of breaking the watcher.
  *
- *   Bearer realm="https://dockerauth.cn-hangzhou.aliyuncs.com/auth",
- *          service="registry.aliyuncs.com:cn-hangzhou:26842"
- *
- * The generic `DockerRegistryV2` implementation only sends Basic credentials
- * when they are configured, and sends no `Authorization` header at all
- * otherwise. That makes public repositories unusable: every call answers 401
- * ("Request failed with status code 401") even though `docker pull` works
- * anonymously, because the Docker CLI performs the Bearer handshake below.
- *
- * The handshake itself is implemented once in `DockerRegistryV2`
- * (`getBearerChallenge` + `getBearerToken`), which also caches tokens per
- * `(registryUrl, image, credentials)` with their `expires_in` and applies the
- * configured proxy. This provider only wires the two calls together; an earlier
- * fork-local copy of the handshake had no timeout, no expiry and ignored the
- * proxy configuration.
- *
- * Any failure degrades to the previous behaviour instead of throwing, so a
- * registry that does not advertise a realm keeps working as before.
+ * Fork note: `registryPattern` stays stricter than upstream (`[\w-]+\.` per
+ * label) so hosts like `evilaliyuncs.com` cannot be coerced into ACR.
  */
 class Alibaba extends DockerRegistryV2 {
     protected registryPattern = /^(?:[\w-]+\.)*aliyuncs\.com$/;
@@ -45,36 +32,33 @@ class Alibaba extends DockerRegistryV2 {
     }
 
     /**
-     * Registry API origin (e.g. `https://registry.cn-hangzhou.aliyuncs.com`).
-     *
-     * `normalizeImage()` stores the base with a `/v2` suffix, and the image may
-     * carry a repository path; both must be dropped because
-     * `getBearerChallenge()` appends `/v2/` to the origin itself.
+     * Derive the registry API origin (e.g. `https://registry.cn-hangzhou.aliyuncs.com`)
+     * from the image. `normalizeImage()` stores the base with a `/v2` suffix, so
+     * it has to be stripped because `getBearerChallenge()` appends `/v2/` itself.
      */
     private getRegistryApiBase(image: ContainerImage): string {
-        const url = String(
-            (this.configuration && this.configuration.url) ||
-                (image.registry && image.registry.url) ||
-                '',
-        ).trim();
+        const url = String((image as any)?.registry?.url || '').trim();
         if (!url) {
             return '';
         }
+        let normalized = url;
+        if (
+            !normalized.startsWith('http://') &&
+            !normalized.startsWith('https://')
+        ) {
+            normalized = `https://${normalized}`;
+        }
         try {
-            return new URL(url).origin;
+            return new URL(normalized).origin;
         } catch {
-            const host = url
-                .replace(/^\/+/, '')
-                .replace(/^https?:\/\//, '')
-                .replace(/\/.*$/, '');
-            return host ? `https://${host}` : '';
+            return '';
         }
     }
 
     async authenticate(
         image: ContainerImage,
-        requestOptions: AxiosRequestConfig,
-    ): Promise<AxiosRequestConfig> {
+        requestOptions: HttpRequestOptions,
+    ): Promise<HttpRequestOptions> {
         // A pre-issued Bearer token can be supplied directly via the `token`
         // configuration field (upstream 9.7.0, fixes #1519). When no Basic
         // credentials are configured, use it verbatim instead of performing
@@ -90,43 +74,31 @@ class Alibaba extends DockerRegistryV2 {
         const registryUrl = this.getRegistryApiBase(image);
 
         if (!registryUrl) {
-            return credentials
-                ? this.authenticateBasic(requestOptions, credentials)
-                : requestOptions;
+            // Missing image/registry URL: degrade to the generic provider
+            // (Basic if credentials are configured, else unauthenticated).
+            return super.authenticate(image, requestOptions);
         }
 
         try {
-            const challenge = await this.getBearerChallenge(registryUrl);
-            if (!challenge?.realm) {
-                // No Bearer challenge (anonymous registry, or Basic auth):
-                // keep the previous behaviour.
-                return credentials
-                    ? this.authenticateBasic(requestOptions, credentials)
-                    : requestOptions;
-            }
-
+            // `getBearerToken` returns the cached token first and only probes
+            // the registry for a challenge on a cache miss.
             const token = await this.getBearerToken(
                 image,
                 registryUrl,
                 credentials,
-                challenge,
             );
             if (!token) {
-                throw new Error(
-                    `No token returned by the Alibaba token endpoint ${challenge.realm}`,
-                );
+                return super.authenticate(image, requestOptions);
             }
             return this.authenticateBearer(requestOptions, token);
         } catch (e) {
             // Degrade to the previous behaviour instead of breaking the watcher.
             this.log.warn(
-                `Unable to get an Alibaba Bearer token for ${image.name} (${
+                `Unable to get an Alibaba Bearer token for ${image?.name} (${
                     (e as any).message
                 }) => falling back to basic authentication`,
             );
-            return credentials
-                ? this.authenticateBasic(requestOptions, credentials)
-                : requestOptions;
+            return super.authenticate(image, requestOptions);
         }
     }
 }

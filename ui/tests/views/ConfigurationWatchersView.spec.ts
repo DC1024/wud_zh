@@ -3,13 +3,13 @@ import ConfigurationWatchersView from '@/views/ConfigurationWatchersView.vue';
 import * as watcherService from '@/services/watcher';
 import * as containerService from '@/services/container';
 
-jest.mock('@/services/watcher', () => ({
-  getAllWatchers: jest.fn(),
-  getWatcherIcon: jest.fn(() => 'mdi-update'),
+vi.mock('@/services/watcher', () => ({
+  getAllWatchers: vi.fn(),
+  getWatcherIcon: vi.fn(() => 'mdi-update'),
 }));
 
-jest.mock('@/services/container', () => ({
-  getAllContainers: jest.fn(),
+vi.mock('@/services/container', () => ({
+  getAllContainers: vi.fn(),
 }));
 
 const mockWatchers = [
@@ -29,8 +29,8 @@ const mockWatchers = [
 
 describe('ConfigurationWatchersView.vue', () => {
   beforeEach(() => {
-    (watcherService.getAllWatchers as jest.Mock).mockResolvedValue(mockWatchers);
-    (containerService.getAllContainers as jest.Mock).mockResolvedValue([
+    (watcherService.getAllWatchers as ReturnType<typeof vi.fn>).mockResolvedValue(mockWatchers);
+    (containerService.getAllContainers as ReturnType<typeof vi.fn>).mockResolvedValue([
       { watcher: 'local', name: 'whoami', image: 'nginx', state: 'running', watched: true, watchedBy: 'preference' },
     ]);
   });

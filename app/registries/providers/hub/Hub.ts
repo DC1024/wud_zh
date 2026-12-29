@@ -1,11 +1,14 @@
-import axios, { AxiosRequestConfig, AxiosResponse, Method } from 'axios';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import Custom from '../custom/Custom';
 import { BearerChallenge } from '../../DockerRegistryV2';
 import { getUserAgent } from '../../Registry';
 import { ContainerImage } from '../../../model/container';
 import * as hubMirrorStore from '../../../store/hubMirror';
-import { applyProxyConfig } from '../../../http/proxy';
+import {
+    HttpRequestOptions,
+    HttpResponse,
+    httpRequest,
+} from '../../../http/client';
 
 /** Default Docker Hub registry API base. */
 const DEFAULT_HUB_URL = 'https://registry-1.docker.io';
@@ -200,15 +203,21 @@ class Hub extends Custom {
     async callRegistry<T = any>(options: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
+        rawLimit?: number;
+        alias?: boolean;
         resolveWithFullResponse: true;
-    }): Promise<AxiosResponse<T>>;
+    }): Promise<HttpResponse<T>>;
     async callRegistry<T = any>(options: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
+        rawLimit?: number;
+        alias?: boolean;
         resolveWithFullResponse?: false;
     }): Promise<T>;
     async callRegistry<T = any>({
@@ -216,14 +225,20 @@ class Hub extends Custom {
         url,
         method,
         headers,
+        responseType,
+        rawLimit,
+        alias,
         resolveWithFullResponse,
     }: {
         image: ContainerImage;
         url: string;
-        method?: Method;
-        headers?: any;
+        method?: string;
+        headers?: Record<string, string>;
+        responseType?: 'json' | 'buffer';
+        rawLimit?: number;
+        alias?: boolean;
         resolveWithFullResponse?: boolean;
-    }): Promise<T | AxiosResponse<T>> {
+    }): Promise<T | HttpResponse<T>> {
         const mirrors = this.getMirrors();
         let lastError: any;
 
@@ -238,6 +253,9 @@ class Hub extends Custom {
                         url: Hub.rewriteUrlForMirror(url, mirror),
                         method,
                         headers,
+                        responseType,
+                        rawLimit,
+                        alias,
                         resolveWithFullResponse,
                     } as any),
                 );
@@ -418,8 +436,8 @@ class Hub extends Custom {
      */
     async authenticate(
         image: ContainerImage,
-        requestOptions: AxiosRequestConfig,
-    ) {
+        requestOptions: HttpRequestOptions,
+    ): Promise<HttpRequestOptions> {
         const mirror = this.currentMirror();
         const authUrl = this.authUrlForMirror(mirror);
 
@@ -431,7 +449,7 @@ class Hub extends Custom {
         }
 
         const credentials = this.getAuthCredentials();
-        const axiosConfig: AxiosRequestConfig = {
+        const tokenRequest: HttpRequestOptions = {
             method: 'GET',
             url: `${authUrl}?service=${this.serviceForMirror(
                 mirror,
@@ -440,18 +458,17 @@ class Hub extends Custom {
                 Accept: 'application/json',
                 'User-Agent': getUserAgent(),
             },
+            ...(this.configuration?.proxy
+                ? { proxy: this.configuration.proxy }
+                : {}),
         };
 
         // Add Authorization if any
         if (credentials) {
-            axiosConfig.headers.Authorization = `Basic ${credentials}`;
+            tokenRequest.headers!.Authorization = `Basic ${credentials}`;
         }
 
-        if (this.configuration?.proxy) {
-            applyProxyConfig(axiosConfig, this.configuration.proxy);
-        }
-
-        const response = await axios(axiosConfig);
+        const response = await httpRequest<{ token: string }>(tokenRequest);
         return this.authenticateBearer(requestOptions, response.data.token);
     }
 

@@ -1,4 +1,3 @@
-import { byString, byValues } from 'sort-es';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import logger from '../log';
 import * as schema from './db/schema';
@@ -64,6 +63,7 @@ function buildContainerFromRows(
         delayMinor: containerRow.delayMinor ?? undefined,
         delayMajor: containerRow.delayMajor ?? undefined,
         delayFrom: containerRow.delayFrom ?? undefined,
+        delayStrategy: containerRow.delayStrategy ?? undefined,
         updatedAt: normalizeSqliteTimestamp(containerRow.updatedAt),
     };
 
@@ -89,6 +89,7 @@ function buildContainerFromRows(
             variant: imageRow.variant ?? undefined,
             created: imageRow.created ?? undefined,
             version: imageRow.version ?? undefined,
+            revision: imageRow.revision ?? undefined,
             upstream: imageRow.upstream ?? undefined,
         };
     }
@@ -101,6 +102,7 @@ function buildContainerFromRows(
                 created: historyRow.created ?? undefined,
                 detectedAt: historyRow.detectedAt ?? undefined,
                 version: historyRow.version ?? undefined,
+                revision: historyRow.revision ?? undefined,
                 link: historyRow.link ?? undefined,
                 candidates: historyRow.candidates ?? undefined,
                 preloaded:
@@ -187,6 +189,7 @@ export function completeContainerShapeForApi(container: Container): Container {
         delayMinor: container.delayMinor ?? undefined,
         delayMajor: container.delayMajor ?? undefined,
         delayFrom: container.delayFrom ?? undefined,
+        delayStrategy: container.delayStrategy ?? undefined,
     };
 
     if (container.image) {
@@ -211,6 +214,7 @@ export function completeContainerShapeForApi(container: Container): Container {
             variant: container.image.variant ?? undefined,
             created: container.image.created ?? undefined,
             version: container.image.version ?? undefined,
+            revision: container.image.revision ?? undefined,
             upstream: container.image.upstream ?? undefined,
         };
     }
@@ -222,6 +226,7 @@ export function completeContainerShapeForApi(container: Container): Container {
             created: container.result.created ?? undefined,
             detectedAt: container.result.detectedAt ?? undefined,
             version: container.result.version ?? undefined,
+            revision: container.result.revision ?? undefined,
             link: container.result.link ?? undefined,
             candidates: container.result.candidates ?? undefined,
             preloaded: container.result.preloaded ?? undefined,
@@ -304,6 +309,7 @@ export function insertContainer(container: any): Container {
             delayMinor: containerToSave.delayMinor,
             delayMajor: containerToSave.delayMajor,
             delayFrom: containerToSave.delayFrom,
+            delayStrategy: containerToSave.delayStrategy,
         })
         .run();
 
@@ -326,6 +332,7 @@ export function insertContainer(container: any): Container {
                 variant: containerToSave.image.variant,
                 created: containerToSave.image.created,
                 version: containerToSave.image.version,
+                revision: containerToSave.image.revision,
                 upstream: containerToSave.image.upstream,
             })
             .run();
@@ -342,6 +349,7 @@ export function insertContainer(container: any): Container {
                 created: containerToSave.result?.created,
                 detectedAt: containerToSave.result?.detectedAt,
                 version: containerToSave.result?.version,
+                revision: containerToSave.result?.revision,
                 link: containerToSave.result?.link,
                 candidates: containerToSave.result?.candidates,
                 preloaded: containerToSave.result?.preloaded ?? null,
@@ -402,6 +410,7 @@ export function updateContainer(
             delayMinor: containerToReturn.delayMinor,
             delayMajor: containerToReturn.delayMajor,
             delayFrom: containerToReturn.delayFrom,
+            delayStrategy: containerToReturn.delayStrategy,
             updatedAt: sql`CURRENT_TIMESTAMP`,
         })
         .onConflictDoUpdate({
@@ -438,6 +447,7 @@ export function updateContainer(
                 delayMinor: containerToReturn.delayMinor ?? null,
                 delayMajor: containerToReturn.delayMajor ?? null,
                 delayFrom: containerToReturn.delayFrom ?? clearedLabelValue,
+                delayStrategy: containerToReturn.delayStrategy ?? null,
                 updatedAt: sql`CURRENT_TIMESTAMP`,
             },
         })
@@ -462,6 +472,7 @@ export function updateContainer(
                 variant: containerToReturn.image.variant,
                 created: containerToReturn.image.created,
                 version: containerToReturn.image.version,
+                revision: containerToReturn.image.revision,
                 upstream: containerToReturn.image.upstream,
             })
             .onConflictDoUpdate({
@@ -482,6 +493,7 @@ export function updateContainer(
                     variant: containerToReturn.image.variant ?? clearedVersion,
                     created: containerToReturn.image.created,
                     version: containerToReturn.image.version ?? clearedVersion,
+                    revision: containerToReturn.image.revision ?? null,
                     // null (not undefined) so a removed declaration is cleared
                     upstream: containerToReturn.image.upstream ?? null,
                 },
@@ -561,6 +573,10 @@ export function updateContainer(
                     created: containerToReturn.result?.created,
                     version:
                         containerToReturn.result?.version ?? clearedVersion,
+                    revision:
+                        containerToReturn.result?.revision ??
+                        latestHistory.revision ??
+                        null,
                     candidates: containerToReturn.result?.candidates ?? null,
                     preloaded: preloadedToPersist,
                     updateAvailable: containerToReturn.updateAvailable,
@@ -605,6 +621,7 @@ export function updateContainer(
                     created: containerToReturn.result?.created,
                     detectedAt: containerToReturn.result?.detectedAt,
                     version: containerToReturn.result?.version,
+                    revision: containerToReturn.result?.revision,
                     link: containerToReturn.result?.link,
                     candidates: containerToReturn.result?.candidates,
                     preloaded: preloadedToInsert,
@@ -725,14 +742,12 @@ export function getContainers(query: Record<string, any> = {}): Container[] {
     }
 
     return containerList.sort(
-        byValues([
-            [(container: Container) => container.watcher, byString()],
-            [(container: Container) => container.name, byString()],
-            [
-                (container: Container) => container.image?.tag?.value ?? '',
-                byString(),
-            ],
-        ]),
+        (a, b) =>
+            a.watcher.localeCompare(b.watcher) ||
+            a.name.localeCompare(b.name) ||
+            (a.image?.tag?.value ?? '').localeCompare(
+                b.image?.tag?.value ?? '',
+            ),
     );
 }
 
@@ -754,10 +769,66 @@ export function deleteContainer(id: string) {
     }
 }
 
+export interface ContainerHistoryEntry {
+    id: number;
+    containerId: string;
+    tag?: string;
+    digest?: string;
+    created?: string;
+    detectedAt?: string;
+    version?: string;
+    revision?: string;
+    link?: string;
+    candidates?: {
+        major?: string;
+        minor?: string;
+        patch?: string;
+    };
+    preloaded?: boolean;
+    updateAvailable: boolean;
+    updateKind?: string;
+    localValue?: string;
+    remoteValue?: string;
+    semverDiff?: string;
+    errorMessage?: string;
+    checkedAt?: string;
+}
+
+/**
+ * Format a raw container_results_history row into a normalized API/MCP entry.
+ */
+export function formatContainerHistoryRow(
+    row: typeof schema.containerResultsHistory.$inferSelect,
+): ContainerHistoryEntry {
+    return {
+        id: row.id,
+        containerId: row.containerId,
+        tag: row.tag ?? undefined,
+        digest: row.digest ?? undefined,
+        created: row.created ?? undefined,
+        detectedAt: normalizeSqliteTimestamp(row.detectedAt),
+        version: row.version ?? undefined,
+        revision: row.revision ?? undefined,
+        link: row.link ?? undefined,
+        candidates: row.candidates ?? undefined,
+        preloaded:
+            row.preloaded !== null && row.preloaded !== undefined
+                ? Boolean(row.preloaded)
+                : undefined,
+        updateAvailable: Boolean(row.updateAvailable),
+        updateKind: row.updateKind ?? undefined,
+        localValue: row.localValue ?? undefined,
+        remoteValue: row.remoteValue ?? undefined,
+        semverDiff: row.semverDiff ?? undefined,
+        errorMessage: row.errorMessage ?? undefined,
+        checkedAt: normalizeSqliteTimestamp(row.checkedAt),
+    };
+}
+
 /**
  * Get container results history.
  */
-export function getContainerHistory(containerId: string) {
+export function getContainerHistory(containerId: string, limit?: number) {
     let db;
     try {
         db = getDb();
@@ -765,12 +836,17 @@ export function getContainerHistory(containerId: string) {
         return [];
     }
 
-    return db
+    const baseQuery = db
         .select()
         .from(schema.containerResultsHistory)
         .where(eq(schema.containerResultsHistory.containerId, containerId))
-        .orderBy(desc(schema.containerResultsHistory.id))
-        .all();
+        .orderBy(desc(schema.containerResultsHistory.id));
+
+    if (typeof limit === 'number' && Number.isInteger(limit) && limit > 0) {
+        return baseQuery.limit(limit).all();
+    }
+
+    return baseQuery.all();
 }
 
 /**

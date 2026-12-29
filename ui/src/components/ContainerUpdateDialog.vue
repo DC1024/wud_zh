@@ -7,7 +7,7 @@
     <v-card class="rounded-lg">
       <v-toolbar color="primary" density="compact" class="px-2">
         <v-icon class="mr-2">{{ isUpstreamTracked ? 'mdi-source-branch' : 'mdi-package-down' }}</v-icon>
-        <v-toolbar-title class="text-subtitle-1 font-weight-bold">
+        <v-toolbar-title class="text-title-medium font-weight-bold">
           {{ isUpstreamTracked ? $t('containers.rebuildTitle') : $t('containers.updateTitle') }}
         </v-toolbar-title>
         <v-spacer />
@@ -22,12 +22,12 @@
 
       <v-card-text class="pa-4">
         <div class="mb-3">
-          <div class="text-subtitle-1 font-weight-bold">
+          <div class="text-title-medium font-weight-bold">
             {{ containerDisplayName }}
           </div>
           <div
             v-if="containerImageName"
-            class="text-caption text-grey"
+            class="text-body-small text-medium-emphasis"
           >
             {{ containerImageName }}
           </div>
@@ -38,14 +38,14 @@
           style="gap: 16px"
         >
           <div class="text-center">
-            <div class="text-caption text-grey mb-1">{{ $t('containers.currentVersion') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-1">{{ $t('containers.currentVersion') }}</div>
             <v-tooltip v-if="currentVersionTooltip" bottom>
               <template v-slot:activator="{ props }">
                 <v-chip label size="small" variant="outlined" color="info" v-bind="props">
                   {{ currentVersion }}
                 </v-chip>
               </template>
-              <span class="text-caption">{{ currentVersionTooltip }}</span>
+              <span class="text-body-small">{{ currentVersionTooltip }}</span>
             </v-tooltip>
             <v-chip v-else label size="small" variant="outlined" color="info">
               {{ currentVersion }}
@@ -53,14 +53,14 @@
           </div>
           <v-icon color="primary" size="small">mdi-arrow-right</v-icon>
           <div class="text-center">
-            <div class="text-caption text-grey mb-1">{{ $t('containers.availableVersion') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-1">{{ $t('containers.availableVersion') }}</div>
             <v-tooltip v-if="newVersionTooltip" bottom>
               <template v-slot:activator="{ props }">
                 <v-chip label size="small" variant="flat" color="primary" v-bind="props">
                   {{ displayNewVersion }}
                 </v-chip>
               </template>
-              <span class="text-caption">{{ newVersionTooltip }}</span>
+              <span class="text-body-small">{{ newVersionTooltip }}</span>
             </v-tooltip>
             <v-chip v-else label size="small" variant="flat" color="primary">
               {{ displayNewVersion }}
@@ -74,7 +74,7 @@
           variant="tonal"
           density="compact"
           icon="mdi-source-branch"
-          class="mb-3 text-caption"
+          class="mb-3 text-body-small"
         >
           {{ $t('update.rebuildUpstreamPrefix') }}
           <strong>{{ upstreamRef }}</strong>{{ $t('update.rebuildUpstreamMiddle')
@@ -88,7 +88,7 @@
           variant="tonal"
           density="compact"
           icon="mdi-timer-sand"
-          class="mb-3 text-caption"
+          class="mb-3 text-body-small"
         >
           {{ $t('update.overrideCooldownHint') }}
         </v-alert>
@@ -100,7 +100,7 @@
             size="24"
             class="mr-2"
           />
-          <span class="text-caption text-grey">{{ $t('containers.loadingTriggers') }}</span>
+          <span class="text-body-small text-medium-emphasis">{{ $t('containers.loadingTriggers') }}</span>
         </div>
 
         <v-alert
@@ -108,7 +108,7 @@
           type="warning"
           variant="tonal"
           density="compact"
-          class="mt-3 text-caption"
+          class="mt-3 text-body-small"
         >
           {{ $t('update.noCommandTriggerForRebuild', { target: upstreamTarget }) }}
         </v-alert>
@@ -118,7 +118,7 @@
           type="warning"
           variant="tonal"
           density="compact"
-          class="mt-3 text-caption"
+          class="mt-3 text-body-small"
         >
           {{ $t('containers.noUpdateTrigger') }}
         </v-alert>
@@ -130,8 +130,8 @@
           <div class="d-flex align-center">
             <v-icon color="primary" size="small" class="mr-2">mdi-cog-play-outline</v-icon>
             <div>
-              <div class="text-caption text-grey">{{ $t('containers.targetTrigger') }}</div>
-              <div class="text-body-2 font-weight-medium">
+              <div class="text-body-small text-medium-emphasis">{{ $t('containers.targetTrigger') }}</div>
+              <div class="text-body-medium font-weight-medium">
                 {{ singleTriggerLabel }}
               </div>
             </div>

@@ -2,18 +2,19 @@ import { mount } from '@vue/test-utils';
 import LoginView from '@/views/LoginView.vue';
 import LoginBasic from '@/components/LoginBasic.vue';
 import LoginOidc from '@/components/LoginOidc.vue';
-import { getStrategies, getOidcRedirection } from '@/services/auth';
+import { getStrategies, getOidcRedirection, redirectTo } from '@/services/auth';
 
 // Mock services
-jest.mock('@/services/auth', () => ({
-  getStrategies: jest.fn(),
-  getOidcRedirection: jest.fn()
+vi.mock('@/services/auth', () => ({
+  getStrategies: vi.fn(),
+  getOidcRedirection: vi.fn(),
+  redirectTo: vi.fn(),
 }));
 
 // Mock router
 const mockRouter = {
-  push: jest.fn(),
-  replace: jest.fn()
+  push: vi.fn(),
+  replace: vi.fn()
 };
 const mockRoute = {
     query: {} as Record<string, any>
@@ -23,8 +24,9 @@ describe('LoginView', () => {
   let wrapper: any;
 
   beforeEach(() => {
-    (getStrategies as jest.Mock).mockReset();
-    (getOidcRedirection as jest.Mock).mockReset();
+    (getStrategies as ReturnType<typeof vi.fn>).mockReset();
+    (getOidcRedirection as ReturnType<typeof vi.fn>).mockReset();
+    (redirectTo as ReturnType<typeof vi.fn>).mockReset();
     mockRouter.push.mockReset();
     mockRouter.replace.mockReset();
     mockRoute.query = {};
@@ -45,7 +47,7 @@ describe('LoginView', () => {
               },
               provide: {
                   eventBus: {
-                      emit: jest.fn()
+                      emit: vi.fn()
                   }
               }
           },
@@ -85,11 +87,11 @@ describe('LoginView', () => {
 
   describe('mounted() — error query param handling', () => {
       let originalHistoryReplaceState: typeof window.history.replaceState;
-      let mockHistoryReplaceState: jest.Mock;
+      let mockHistoryReplaceState: ReturnType<typeof vi.fn>;
 
       beforeEach(() => {
           originalHistoryReplaceState = window.history.replaceState;
-          mockHistoryReplaceState = jest.fn();
+          mockHistoryReplaceState = vi.fn();
           window.history.replaceState = mockHistoryReplaceState;
       });
 
@@ -99,20 +101,21 @@ describe('LoginView', () => {
 
       it('uses window.history.replaceState() (not $router.replace()) to strip ?error from URL', () => {
           // Simulate a webHistory URL where ?error is a real query param (production mode)
-          Object.defineProperty(window, 'location', {
-              configurable: true,
-              value: { href: 'http://localhost/login?error=Access+denied' },
-          });
-          mockRoute.query = { error: 'Access denied' };
-          mountComponent([{ type: 'oidc', name: 'authentik' }]);
+          originalHistoryReplaceState.call(window.history, {}, '', '/login?error=Access+denied');
+          try {
+              mockRoute.query = { error: 'Access denied' };
+              mountComponent([{ type: 'oidc', name: 'authentik' }]);
 
-          // window.history.replaceState must be called to strip ?error
-          expect(mockHistoryReplaceState).toHaveBeenCalled();
-          const calledUrl: string = mockHistoryReplaceState.mock.calls[0][2];
-          expect(calledUrl).not.toContain('error');
+              // window.history.replaceState must be called to strip ?error
+              expect(mockHistoryReplaceState).toHaveBeenCalled();
+              const calledUrl: string = mockHistoryReplaceState.mock.calls[0][2];
+              expect(calledUrl).not.toContain('error');
 
-          // $router.replace() must NOT be called (would re-trigger beforeRouteEnter → infinite loop)
-          expect(mockRouter.replace).not.toHaveBeenCalled();
+              // $router.replace() must NOT be called (would re-trigger beforeRouteEnter → infinite loop)
+              expect(mockRouter.replace).not.toHaveBeenCalled();
+          } finally {
+              originalHistoryReplaceState.call(window.history, {}, '', '/');
+          }
       });
 
       it('emits error notification after stripping ?error from URL', (done) => {
@@ -138,10 +141,10 @@ describe('LoginView', () => {
 
   describe('Route Hook (beforeRouteEnter)', () => {
       it('does NOT automatically redirect to OIDC when an error is present in query', async () => {
-          (getStrategies as jest.Mock).mockResolvedValue([
+          (getStrategies as ReturnType<typeof vi.fn>).mockResolvedValue([
               { type: 'oidc', name: 'authentik', redirect: true }
           ]);
-          const next = jest.fn();
+          const next = vi.fn();
           const to = { query: { error: 'Access denied' } };
           await LoginView.beforeRouteEnter.call(LoginView, to, {}, next);
 
@@ -149,8 +152,8 @@ describe('LoginView', () => {
           expect(next).toHaveBeenCalledWith(expect.any(Function));
       });
       it('redirects to home if anonymous auth is enabled', async () => {
-          (getStrategies as jest.Mock).mockResolvedValue([{ type: 'anonymous' }]);
-          const next = jest.fn();
+          (getStrategies as ReturnType<typeof vi.fn>).mockResolvedValue([{ type: 'anonymous' }]);
+          const next = vi.fn();
           
           await LoginView.beforeRouteEnter.call(LoginView, {}, {}, next);
           
@@ -158,30 +161,23 @@ describe('LoginView', () => {
       });
 
       it('redirects to OIDC url if OIDC redirect is enabled', async () => {
-          (getStrategies as jest.Mock).mockResolvedValue([{ type: 'oidc', redirect: true, name: 'google' }]);
-          (getOidcRedirection as jest.Mock).mockResolvedValue({ url: 'http://google.com' });
+          (getStrategies as ReturnType<typeof vi.fn>).mockResolvedValue([{ type: 'oidc', redirect: true, name: 'google' }]);
+          (getOidcRedirection as ReturnType<typeof vi.fn>).mockResolvedValue({ url: 'http://google.com' });
           
-          // Mock window.location
-          const originalLocation = window.location;
-          delete window.location;
-          window.location = { href: '' };
-          
-          const next = jest.fn();
+          const next = vi.fn();
           await LoginView.beforeRouteEnter.call(LoginView, {}, {}, next);
-          
-          expect(window.location.href).toBe('http://google.com');
+
+          expect(redirectTo).toHaveBeenCalledWith('http://google.com');
           expect(next).not.toHaveBeenCalled();
-          
-          window.location = originalLocation;
       });
 
       it('filters supported strategies and populates vm when multiple strategies exist', async () => {
-          (getStrategies as jest.Mock).mockResolvedValue([
+          (getStrategies as ReturnType<typeof vi.fn>).mockResolvedValue([
               { type: 'basic', name: 'local' },
               { type: 'oidc', name: 'google' },
               { type: 'unsupported' }
           ]);
-          const next = jest.fn();
+          const next = vi.fn();
           
           await LoginView.beforeRouteEnter.call(LoginView, { query: {} }, {}, next);
           
@@ -196,24 +192,18 @@ describe('LoginView', () => {
       });
 
       it('automatically redirects to OIDC when only OIDC strategy is available', async () => {
-          (getStrategies as jest.Mock).mockResolvedValue([
+          (getStrategies as ReturnType<typeof vi.fn>).mockResolvedValue([
               { type: 'oidc', name: 'authentik', redirect: false }
           ]);
-          (getOidcRedirection as jest.Mock).mockResolvedValue({ url: 'http://authentik.com/auth' });
+          (getOidcRedirection as ReturnType<typeof vi.fn>).mockResolvedValue({ url: 'http://authentik.com/auth' });
 
-          const originalLocation = window.location;
-          delete (window as any).location;
-          (window as any).location = { href: '' };
-
-          const next = jest.fn();
+          const next = vi.fn();
           const to = { query: { next: '/containers' } };
           await LoginView.beforeRouteEnter.call(LoginView, to, {}, next);
 
           expect(getOidcRedirection).toHaveBeenCalledWith('authentik', '/containers');
-          expect(window.location.href).toBe('http://authentik.com/auth');
+          expect(redirectTo).toHaveBeenCalledWith('http://authentik.com/auth');
           expect(next).not.toHaveBeenCalled();
-
-          window.location = originalLocation;
       });
   });
 

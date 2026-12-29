@@ -1,8 +1,6 @@
-import Joi from 'joi';
-import JoiCronExpression from 'joi-cron-expression';
-const joi = JoiCronExpression(Joi);
 import cron from 'node-cron';
-import parse from 'parse-docker-image-name';
+import { cronExpressionSchema } from '../../cron';
+import parse from '../../../model/imageRef';
 import { Logger } from 'pino';
 import {
     KubeConfig,
@@ -41,6 +39,7 @@ import {
     KEY_WATCH_DELAY_MINOR,
     KEY_WATCH_DELAY_MAJOR,
     KEY_WATCH_DELAY_FROM,
+    KEY_WATCH_DELAY_STRATEGY,
 } from './annotation';
 import * as storeContainer from '../../../store/container';
 import {
@@ -55,15 +54,12 @@ import {
     resolveRegistry,
     isRegistryRegistered,
 } from '../../../registries/registryProvider';
-import {
-    resolveCandidateTag,
-    resolveUpdateCandidatesByKind,
-    isNonContainerArtifactError,
-} from '../../../registries/Registry';
+import { isNonContainerArtifactError } from '../../../registries/Registry';
 import { isOneshot } from '../../../runtime/mode';
 import { getWatchContainerGauge } from '../../../prometheus/watcher';
 import Watcher, { createDelayConfigurationSchema } from '../../Watcher';
-import { resolveCandidateConfig, resolveDigestConfig } from '../../imageConfig';
+import { resolveCandidateUpdate } from '../../candidateResolution';
+import { prepareVersionSource, resolveDigestConfig } from '../../imageConfig';
 import { resolveLocalManifestDigest } from '../../localManifestDigest';
 import {
     wudVersionSource,
@@ -90,6 +86,8 @@ export interface KubernetesWatcherConfiguration extends ComponentConfiguration {
     delayminor?: string;
     delaymajor?: string;
     delayfrom?: string;
+    delaystrategy?: string;
+    delaymaxcandidates?: number;
 }
 
 /** Internal representation of a K8s workload before WUD mapping. */
@@ -278,7 +276,7 @@ export class Kubernetes extends Watcher {
     // ─── Configuration Schema ─────────────────────────────────────────────────
 
     getConfigurationSchema() {
-        return joi.object().keys({
+        return this.joi.object().keys({
             /**
              * Path to a kubeconfig file.
              * If omitted, in-cluster config (ServiceAccount) is used.
@@ -292,7 +290,7 @@ export class Kubernetes extends Watcher {
             namespace: this.joi.string().allow('').default(''),
 
             /** Cron schedule for periodic polling. */
-            cron: joi.string().cron().default('0 * * * *'),
+            cron: cronExpressionSchema().default('0 * * * *'),
 
             /** Random jitter in ms applied to the cron schedule. */
             jitter: this.joi.number().integer().min(0).default(60000),
@@ -468,7 +466,7 @@ export class Kubernetes extends Watcher {
             );
         } catch (e: any) {
             logContainer.warn(`Error when processing (${e.message})`);
-            logContainer.debug(e);
+            logContainer.debug(this.errorForRegistryLog(e));
             containerWithResult.error = { message: e.message };
         }
 
@@ -775,19 +773,26 @@ export class Kubernetes extends Watcher {
         const triggerInclude = getAnnotation(KEY_TRIGGER_INCLUDE);
         const triggerExclude = getAnnotation(KEY_TRIGGER_EXCLUDE);
         const stack = getAnnotation(KEY_STACK) ?? workload.namespace;
-        const { delay, delayPatch, delayMinor, delayMajor, delayFrom } =
-            this.resolveContainerDelays(
-                {
-                    delay:
-                        getAnnotation(KEY_WATCH_DELAY) ||
-                        getAnnotation(KEY_TAG_DELAY),
-                    delayPatch: getAnnotation(KEY_WATCH_DELAY_PATCH),
-                    delayMinor: getAnnotation(KEY_WATCH_DELAY_MINOR),
-                    delayMajor: getAnnotation(KEY_WATCH_DELAY_MAJOR),
-                    delayFrom: getAnnotation(KEY_WATCH_DELAY_FROM),
-                },
-                this.configuration,
-            );
+        const {
+            delay,
+            delayPatch,
+            delayMinor,
+            delayMajor,
+            delayFrom,
+            delayStrategy,
+        } = this.resolveContainerDelays(
+            {
+                delay:
+                    getAnnotation(KEY_WATCH_DELAY) ||
+                    getAnnotation(KEY_TAG_DELAY),
+                delayPatch: getAnnotation(KEY_WATCH_DELAY_PATCH),
+                delayMinor: getAnnotation(KEY_WATCH_DELAY_MINOR),
+                delayMajor: getAnnotation(KEY_WATCH_DELAY_MAJOR),
+                delayFrom: getAnnotation(KEY_WATCH_DELAY_FROM),
+                delayStrategy: getAnnotation(KEY_WATCH_DELAY_STRATEGY),
+            },
+            this.configuration,
+        );
 
         const containerId = buildContainerId(
             workload.namespace,
@@ -904,6 +909,10 @@ export class Kubernetes extends Watcher {
                     containerInStore.delayFrom = delayFrom;
                     isUpdated = true;
                 }
+                if (containerInStore.delayStrategy !== delayStrategy) {
+                    containerInStore.delayStrategy = delayStrategy;
+                    isUpdated = true;
+                }
 
                 if (isUpdated) {
                     storeContainer.updateContainer(containerInStore);
@@ -986,6 +995,7 @@ export class Kubernetes extends Watcher {
             delayMinor,
             delayMajor,
             delayFrom,
+            delayStrategy,
             image: {
                 id: imageId,
                 registry: {
@@ -1031,6 +1041,10 @@ export class Kubernetes extends Watcher {
      * Mirrors Docker.findNewVersion().
      */
     async findNewVersion(container: Container, logContainer: any) {
+        const selectVersion =
+            prepareVersionSource(container) !== undefined
+                ? 'single-platform'
+                : false;
         let registryProvider;
         try {
             registryProvider = getRegistry(container.image.registry.name);
@@ -1083,56 +1097,21 @@ export class Kubernetes extends Watcher {
             logContainer,
         );
 
-        const selectVersion =
-            container.labels?.[wudVersionSource] !== undefined
-                ? 'single-platform'
-                : false;
         const currentImage =
             !selectVersion ||
             (container.image.id?.endsWith('@' + container.image.digest.repo) &&
                 matchesRepository(container.image, container.image.id));
         if (!currentImage) delete container.image.version;
         const { tag: candidateTag, remoteDigest: candidateRemoteDigest } =
-            await resolveCandidateTag(
-                registryProvider,
-                container.image,
-                tagsCandidates,
-                logContainer,
-                selectVersion,
-            );
-
-        // Keep the best candidate per semver kind (major / minor / patch)
-        if (candidateTag && container.image.tag.semver) {
-            const candidatesByKind = await resolveUpdateCandidatesByKind(
+            await resolveCandidateUpdate({
                 registryProvider,
                 container,
                 tagsCandidates,
-                candidateTag,
-                logContainer,
-            );
-            if (Object.keys(candidatesByKind).length > 0) {
-                result.candidates = candidatesByKind;
-            }
-        }
-
-        if (candidateTag) {
-            result.tag = candidateTag;
-            if (candidateRemoteDigest?.digest) {
-                result.digest = candidateRemoteDigest.digest;
-                result.created = candidateRemoteDigest.created;
-                if (candidateRemoteDigest.indexDigest) {
-                    result.indexDigest = candidateRemoteDigest.indexDigest;
-                }
-            }
-            await resolveCandidateConfig({
-                registryProvider,
-                container,
-                candidateTag,
-                candidateRemoteDigest,
                 result,
                 logContainer,
+                selectVersion,
+                maxCandidates: this.configuration.delaymaxcandidates,
             });
-        }
 
         if (watchDigest && container.image.digest.repo) {
             const imageToGetDigestFrom = JSON.parse(
@@ -1149,6 +1128,7 @@ export class Kubernetes extends Watcher {
                             imageToGetDigestFrom,
                             undefined,
                             selectVersion,
+                            { compareInstalled: !candidateTag },
                         );
                 } catch (e: any) {
                     if (isNonContainerArtifactError(e)) {

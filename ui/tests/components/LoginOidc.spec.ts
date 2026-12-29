@@ -1,27 +1,13 @@
 import { mount } from '@vue/test-utils';
 import LoginOidc from '@/components/LoginOidc.vue';
 
-jest.mock('@/services/auth', () => ({
-  getOidcRedirection: jest.fn(() => Promise.resolve({ url: 'http://test.com' }))
+vi.mock('@/services/auth', () => ({
+  getOidcRedirection: vi.fn(() => Promise.resolve({ url: 'http://test.com' })),
+  redirectTo: vi.fn(),
 }));
 
 describe('LoginOidc', () => {
   let wrapper;
-  const originalLocation = window.location;
-
-  beforeAll(() => {
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      value: { href: '' },
-    });
-  });
-
-  afterAll(() => {
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      value: originalLocation,
-    });
-  });
 
   beforeEach(() => {
     try {

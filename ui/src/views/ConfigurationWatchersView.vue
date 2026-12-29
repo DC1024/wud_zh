@@ -5,7 +5,7 @@
       <v-toolbar color="surface" density="compact" class="px-3 py-1">
         <v-icon :icon="watcherIcon" class="mr-2 text-primary" size="24"></v-icon>
         <div class="d-flex align-center">
-          <span class="text-subtitle-1 font-weight-bold mr-2">{{ $t('servers.title') }}</span>
+          <span class="text-title-medium font-weight-bold mr-2">{{ $t('servers.title') }}</span>
           <v-chip size="x-small" color="primary" variant="tonal" class="font-weight-medium">
             {{ watchersFiltered.length }}
           </v-chip>
@@ -71,8 +71,8 @@
         <!-- Source Column (host / socket / default) -->
         <template #[`item.source`]="{ item }">
           <div class="d-flex align-center">
-            <v-icon size="small" class="mr-1 text-grey">{{ sourceIcon(item.raw || item) }}</v-icon>
-            <span class="text-body-2 text-high-emphasis" v-if="sourceHost(item.raw || item)">{{ sourceHost(item.raw || item) }}</span>
+            <v-icon size="small" class="mr-1 text-medium-emphasis">{{ sourceIcon(item.raw || item) }}</v-icon>
+            <span class="text-body-medium text-high-emphasis" v-if="sourceHost(item.raw || item)">{{ sourceHost(item.raw || item) }}</span>
             <v-chip
               v-else
               label
@@ -88,15 +88,15 @@
 
         <!-- Port Column -->
         <template #[`item.port`]="{ item }">
-          <span v-if="sourcePort(item.raw || item)" class="text-body-2">
+          <span v-if="sourcePort(item.raw || item)" class="text-body-medium">
             {{ sourcePort(item.raw || item) }}
           </span>
-          <span v-else class="text-caption text-grey font-italic">{{ $t('common.empty') }}</span>
+          <span v-else class="text-body-small text-medium-emphasis font-italic">{{ $t('common.empty') }}</span>
         </template>
 
         <!-- Cron Column -->
         <template #[`item.cron`]="{ item }">
-          <v-chip label variant="outlined" color="grey-darken-1" size="small" class="font-mono">
+          <v-chip label variant="outlined" size="small" class="font-mono text-medium-emphasis">
             {{ getCron(item.raw || item) }}
           </v-chip>
         </template>
@@ -127,11 +127,11 @@
 
         <!-- Empty state -->
         <template v-slot:no-data>
-          <div class="pa-8 text-center text-grey">
+          <div class="pa-8 text-center text-medium-emphasis">
             <v-icon size="64" class="mb-4 opacity-50">{{ watcherIcon }}</v-icon>
-            <div class="text-h6">{{ $t('servers.noServers') }}</div>
-            <div class="text-body-2" v-if="search">{{ $t('config.tryClearSearch') }}</div>
-            <div class="text-body-2" v-else>{{ $t('servers.noServersConfigured') }}</div>
+            <div class="text-title-large">{{ $t('servers.noServers') }}</div>
+            <div class="text-body-medium" v-if="search">{{ $t('config.tryClearSearch') }}</div>
+            <div class="text-body-medium" v-else>{{ $t('servers.noServersConfigured') }}</div>
           </div>
         </template>
       </v-data-table>
@@ -139,7 +139,7 @@
 
     <!-- Server intro hint -->
     <v-card class="border mt-4" elevation="0" rounded="lg">
-      <v-card-text class="text-body-2 text-medium-emphasis pa-4">
+      <v-card-text class="text-body-medium text-medium-emphasis pa-4">
         <v-icon size="small" class="mr-2 text-primary align-top">mdi-information-outline</v-icon>
         {{ $t('servers.subtitle') }}
       </v-card-text>
@@ -152,7 +152,7 @@
       temporary
       :width="560"
       class="border-s"
-      elevation="16"
+      elevation="5"
     >
       <template v-if="selectedWatcher">
         <!-- Drawer Header -->
@@ -160,10 +160,10 @@
           <div class="d-flex align-center overflow-hidden mr-2" style="flex: 1">
             <v-icon :icon="watcherIcon" size="24" class="mr-2 text-primary flex-shrink-0" />
             <div class="text-truncate">
-              <div class="text-subtitle-1 font-weight-bold text-truncate">
+              <div class="text-title-medium font-weight-bold text-truncate">
                 {{ selectedWatcher.name }}
               </div>
-              <div class="text-caption text-grey text-truncate">
+              <div class="text-body-small text-medium-emphasis text-truncate">
                 {{ $t('servers.detailTitle') }}
               </div>
             </div>
@@ -197,7 +197,7 @@
       <v-card rounded="lg" class="border">
         <v-toolbar color="surface" density="compact" class="px-3 border-b">
           <v-icon icon="mdi-server-plus" size="22" class="mr-2 text-primary"></v-icon>
-          <v-toolbar-title class="text-subtitle-1 font-weight-bold">{{ $t('servers.wizardTitle') }}</v-toolbar-title>
+          <v-toolbar-title class="text-title-medium font-weight-bold">{{ $t('servers.wizardTitle') }}</v-toolbar-title>
           <v-spacer></v-spacer>
           <v-btn icon="mdi-close" variant="text" size="small" @click="wizardOpen = false"></v-btn>
         </v-toolbar>
@@ -208,10 +208,10 @@
             <v-avatar
               size="24"
               :color="idx < wizardStep ? 'success' : (idx === wizardStep ? 'primary' : 'grey-lighten-2')"
-              class="font-weight-bold text-white text-caption"
+              class="font-weight-bold text-white text-body-small"
             >{{ idx < wizardStep ? '✓' : (idx + 1) }}</v-avatar>
             <span
-              class="ml-1 text-caption font-weight-medium"
+              class="ml-1 text-body-small font-weight-medium"
               :class="idx === wizardStep ? 'text-primary' : 'text-medium-emphasis'"
             >{{ $t(s.title) }}</span>
           </div>
@@ -219,9 +219,9 @@
 
         <v-divider />
 
-        <v-card-text class="pa-4 text-body-2">
+        <v-card-text class="pa-4 text-body-medium">
           <div v-if="wizardStep === 0">
-            <div class="text-caption text-medium-emphasis mb-3">{{ $t('servers.step1Hint') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-3">{{ $t('servers.step1Hint') }}</div>
             <v-text-field
               v-model="wizard.name"
               :label="$t('servers.nameLabel')"
@@ -272,40 +272,40 @@
               hide-details
               class="mt-4"
             ></v-text-field>
-            <div class="text-caption text-grey mt-1">{{ $t('servers.proxyPortHint') }}</div>
+            <div class="text-body-small text-medium-emphasis mt-1">{{ $t('servers.proxyPortHint') }}</div>
           </div>
 
           <div v-else-if="wizardStep === 1">
-            <div class="text-caption text-medium-emphasis mb-3">{{ $t('servers.step2Hint') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-3">{{ $t('servers.step2Hint') }}</div>
 
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.step2ProxyBlockTitle') }}</div>
-            <div class="text-caption text-grey mb-1">{{ $t('servers.step2ProxyBlockHint') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.step2ProxyBlockTitle') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-1">{{ $t('servers.step2ProxyBlockHint') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ proxyComposeYaml }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ proxyComposeYaml }}</pre>
             </v-card>
 
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.step2UserTitle') }}</div>
-            <div class="text-caption text-grey mb-1">{{ $t('servers.step2UserHint') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.step2UserTitle') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-1">{{ $t('servers.step2UserHint') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ targetUserCommands }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ targetUserCommands }}</pre>
             </v-card>
 
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.step2PubkeyTitle') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.step2PubkeyTitle') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-1">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ authorizedKeysLine }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ authorizedKeysLine }}</pre>
             </v-card>
           </div>
 
           <div v-else>
-            <div class="text-caption text-medium-emphasis mb-3">{{ $t('servers.step3Hint') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-3">{{ $t('servers.step3Hint') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ wudYamlBlock }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ wudYamlBlock }}</pre>
             </v-card>
 
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.step3RebuildTitle') }}</div>
-            <div class="text-caption text-grey mb-1">{{ $t('servers.step3RebuildHint') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.step3RebuildTitle') }}</div>
+            <div class="text-body-small text-medium-emphasis mb-1">{{ $t('servers.step3RebuildHint') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ rebuildCommand }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ rebuildCommand }}</pre>
             </v-card>
           </div>
         </v-card-text>
@@ -340,23 +340,23 @@
       <v-card rounded="lg" class="border">
         <v-toolbar color="surface" density="compact" class="px-3 border-b">
           <v-icon icon="mdi-server-remove" size="22" class="mr-2 text-error"></v-icon>
-          <v-toolbar-title class="text-subtitle-1 font-weight-bold">
+          <v-toolbar-title class="text-title-medium font-weight-bold">
             {{ $t('servers.removeTitle') }}: {{ removeTarget ? removeTarget.name : '' }}
           </v-toolbar-title>
           <v-spacer></v-spacer>
           <v-btn icon="mdi-close" variant="text" size="small" @click="removeDialog = false"></v-btn>
         </v-toolbar>
 
-        <v-card-text class="pa-4 text-body-2">
-          <div class="text-caption text-medium-emphasis mb-3">{{ $t('servers.removeHint') }}</div>
+        <v-card-text class="pa-4 text-body-medium">
+          <div class="text-body-small text-medium-emphasis mb-3">{{ $t('servers.removeHint') }}</div>
           <div v-if="removeTarget" class="mb-3">
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.removeSidecar') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.removeSidecar') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ removeSidecarCommand }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ removeSidecarCommand }}</pre>
             </v-card>
-            <div class="text-subtitle-2 font-weight-bold mb-1">{{ $t('servers.removeYaml') }}</div>
+            <div class="text-title-small font-weight-bold mb-1">{{ $t('servers.removeYaml') }}</div>
             <v-card variant="tonal" color="grey-darken-4" rounded="md" class="mb-3">
-              <pre class="pa-3 text-caption code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ rebuildCommand }}</pre>
+              <pre class="pa-3 text-body-small code-block mb-0" style="white-space: pre-wrap; word-break: break-word;">{{ rebuildCommand }}</pre>
             </v-card>
           </div>
         </v-card-text>

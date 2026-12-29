@@ -1,7 +1,5 @@
 import joi from 'joi';
 import semver from 'semver';
-import flat from 'flat';
-import { snakeCase } from 'snake-case';
 import logger from '../log';
 import * as tag from '../tag';
 
@@ -119,6 +117,7 @@ export interface ContainerImage {
     variant?: string;
     created?: string;
     version?: string;
+    revision?: string;
     /**
      * Upstream (base) image to look up in the registry instead of the
      * container's own image. Set for locally built images that declare their
@@ -158,6 +157,21 @@ export function parseDelayFrom(
     return CONTAINER_DELAY_FROM.find((known) => known === normalized);
 }
 
+export const CONTAINER_DELAY_STRATEGIES = ['latest', 'matured'] as const;
+export type ContainerDelayStrategy =
+    (typeof CONTAINER_DELAY_STRATEGIES)[number];
+
+/**
+ * Normalize a cool-down strategy (label or watcher setting).
+ * @returns the lowercased value, or undefined when empty or not a known value.
+ */
+export function parseDelayStrategy(
+    value: string | undefined,
+): ContainerDelayStrategy | undefined {
+    const normalized = value?.trim().toLowerCase();
+    return CONTAINER_DELAY_STRATEGIES.find((known) => known === normalized);
+}
+
 export interface ContainerResult {
     tag?: string;
     digest?: string;
@@ -166,6 +180,7 @@ export interface ContainerResult {
     /** When the watcher first saw this exact result (tag + digest). */
     detectedAt?: string;
     version?: string;
+    revision?: string;
     link?: string;
     changelogUrl?: string;
     preloaded?: boolean;
@@ -212,6 +227,8 @@ export interface Container {
     delayMajor?: string;
     /** Start of the cool-down: image creation date (default) or first detection. */
     delayFrom?: ContainerDelayFrom;
+    /** Cool-down strategy: newest tag only ('latest', default) or newest matured tag ('matured'). */
+    delayStrategy?: ContainerDelayStrategy;
     isCoolingDown?: boolean;
     coolingDownUntil?: number;
     overrideCooldown?: boolean;
@@ -327,6 +344,12 @@ const schema = joi.object({
         .valid(...CONTAINER_DELAY_FROM)
         .allow(null)
         .optional(),
+    delayStrategy: joi
+        .string()
+        .lowercase()
+        .valid(...CONTAINER_DELAY_STRATEGIES)
+        .allow(null)
+        .optional(),
     isCoolingDown: joi.boolean().default(false),
     coolingDownUntil: joi.number().optional(),
     overrideCooldown: joi.boolean().optional(),
@@ -368,6 +391,7 @@ const schema = joi.object({
             variant: joi.string(),
             created: joi.string().isoDate(),
             version: joi.string().optional().allow(null, ''),
+            revision: joi.string().max(128).optional().allow(null, ''),
             upstream: joi
                 .object({
                     ref: joi.string().min(1).required(),
@@ -391,6 +415,7 @@ const schema = joi.object({
         created: joi.string().isoDate(),
         detectedAt: joi.string().isoDate(),
         version: joi.string(),
+        revision: joi.string().max(128).optional().allow(null, ''),
         link: httpUriSchema.optional().allow(''),
         changelogUrl: httpUriSchema.optional().allow(''),
         preloaded: joi.boolean().optional(),
@@ -465,7 +490,121 @@ export const OCI_SOURCE_LABEL = 'org.opencontainers.image.source';
 export const LEGACY_VCS_URL_LABEL = 'org.label-schema.vcs-url';
 export const OCI_DOCUMENTATION_LABEL = 'org.opencontainers.image.documentation';
 export const OCI_URL_LABEL = 'org.opencontainers.image.url';
+export const OCI_REVISION_LABEL = 'org.opencontainers.image.revision';
 export const OCI_UPSTREAM_LABEL_KEYS = [OCI_SOURCE_LABEL, LEGACY_VCS_URL_LABEL];
+
+export interface ForgeInfo {
+    provider: 'github' | 'gitlab' | 'codeberg';
+    repoUrl: string;
+    releasesUrl: string;
+    compareUrlTemplate: (fromRev: string, toRev: string) => string;
+}
+
+const MAX_OCI_REVISION_LENGTH = 128;
+const FORGE_SEGMENT_REGEX = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Sanitize an untrusted OCI revision value (e.g. `org.opencontainers.image.revision`).
+ * Rejects non-strings, empty values, ASCII control characters, and values > 128 chars.
+ */
+export function sanitizeOciRevision(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const trimmed = raw.trim();
+    if (trimmed === '' || trimmed.length > MAX_OCI_REVISION_LENGTH) {
+        return undefined;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return undefined;
+        }
+    }
+    return trimmed;
+}
+
+/**
+ * Derive forge metadata from a clean repository root URL on GitHub, GitLab (including subgroups), or Codeberg.
+ * Returns undefined for non-forge URLs or non-root paths (e.g. /releases, /blob, /tree, query params, fragments).
+ */
+export function deriveForgeInfo(rawUrl: unknown): ForgeInfo | undefined {
+    const sanitized = sanitizeHttpUrl(rawUrl, { stripGitSuffix: true });
+    if (!sanitized) {
+        return undefined;
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(sanitized);
+    } catch {
+        return undefined;
+    }
+    if (parsed.search !== '' || parsed.hash !== '' || parsed.port !== '') {
+        return undefined;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const segments = parsed.pathname.split('/').filter((s) => s.length > 0);
+    if (segments.length < 2) {
+        return undefined;
+    }
+    if (
+        segments.some(
+            (segment) =>
+                segment === '.' ||
+                segment === '..' ||
+                !FORGE_SEGMENT_REGEX.test(segment),
+        )
+    ) {
+        return undefined;
+    }
+
+    if (host === 'github.com') {
+        if (segments.length !== 2) {
+            return undefined;
+        }
+        const [owner, repo] = segments;
+        const repoUrl = `https://github.com/${owner}/${repo}`;
+        return {
+            provider: 'github',
+            repoUrl,
+            releasesUrl: `${repoUrl}/releases`,
+            compareUrlTemplate: (fromRev: string, toRev: string) =>
+                `${repoUrl}/compare/${encodeURIComponent(fromRev)}...${encodeURIComponent(toRev)}`,
+        };
+    }
+
+    if (host === 'gitlab.com') {
+        if (segments.includes('-')) {
+            return undefined;
+        }
+        const repoPath = segments.join('/');
+        const repoUrl = `https://gitlab.com/${repoPath}`;
+        return {
+            provider: 'gitlab',
+            repoUrl,
+            releasesUrl: `${repoUrl}/-/releases`,
+            compareUrlTemplate: (fromRev: string, toRev: string) =>
+                `${repoUrl}/-/compare/${encodeURIComponent(fromRev)}...${encodeURIComponent(toRev)}`,
+        };
+    }
+
+    if (host === 'codeberg.org') {
+        if (segments.length !== 2) {
+            return undefined;
+        }
+        const [owner, repo] = segments;
+        const repoUrl = `https://codeberg.org/${owner}/${repo}`;
+        return {
+            provider: 'codeberg',
+            repoUrl,
+            releasesUrl: `${repoUrl}/releases`,
+            compareUrlTemplate: (fromRev: string, toRev: string) =>
+                `${repoUrl}/compare/${encodeURIComponent(fromRev)}...${encodeURIComponent(toRev)}`,
+        };
+    }
+
+    return undefined;
+}
 
 function getFirstLabel(
     labels: Record<string, string> | undefined,
@@ -754,6 +893,9 @@ export function renderLinkTemplate(
         if (containerParam.result.version !== undefined) {
             result.version = containerParam.result.version;
         }
+        if (containerParam.result.revision !== undefined) {
+            result.revision = containerParam.result.revision;
+        }
         if (containerParam.result.changelogUrl !== undefined) {
             result.changelogUrl = containerParam.result.changelogUrl;
         }
@@ -839,15 +981,59 @@ export function resolveContainerMetadata(container: Container): Container {
         container.labels = labels;
     }
 
-    // 2. changelogUrl resolution
+    // 2. upstreamUrl resolution (resolved before changelogUrl to enable deterministic forge releases fallback)
+    const containerIdentifier = container.name || container.id;
+    const explicitUpstream =
+        getFirstLabel(labels, UPSTREAM_LABEL_KEYS) ||
+        (typeof container.upstreamUrl === 'string' &&
+        container.upstreamUrl.trim() !== ''
+            ? container.upstreamUrl.trim()
+            : undefined);
+    let resolvedUpstream: string | undefined;
+    if (explicitUpstream) {
+        resolvedUpstream = renderLinkTemplate(explicitUpstream, container);
+        if (resolvedUpstream && !isValidUri(resolvedUpstream)) {
+            log.warn(
+                `Invalid upstream URL "${resolvedUpstream}" for container ${containerIdentifier}, ignoring`,
+            );
+            resolvedUpstream = undefined;
+        }
+    } else {
+        resolvedUpstream = getFirstValidOciUrl(
+            labels,
+            OCI_UPSTREAM_LABEL_KEYS,
+            containerIdentifier,
+            { stripGitSuffix: true },
+        );
+        if (!resolvedUpstream) {
+            const ociUrlCandidate = getFirstValidOciUrl(
+                labels,
+                [OCI_URL_LABEL],
+                containerIdentifier,
+                { stripGitSuffix: true },
+            );
+            if (ociUrlCandidate && deriveForgeInfo(ociUrlCandidate)) {
+                resolvedUpstream = ociUrlCandidate;
+            }
+        }
+    }
+    container.upstreamUrl = resolvedUpstream || undefined;
+
+    // 3. changelogUrl resolution
     const rawChangelog =
         getFirstLabel(labels, CHANGELOG_LABEL_KEYS) || container.changelogUrl;
     let resolvedChangelog = renderLinkTemplate(rawChangelog, container);
     if (resolvedChangelog && !isValidUri(resolvedChangelog)) {
         log.warn(
-            `Invalid changelog URL "${resolvedChangelog}" for container ${container.name || container.id}, ignoring`,
+            `Invalid changelog URL "${resolvedChangelog}" for container ${containerIdentifier}, ignoring`,
         );
         resolvedChangelog = undefined;
+    }
+    if (!resolvedChangelog && !rawChangelog && container.upstreamUrl) {
+        const forgeInfo = deriveForgeInfo(container.upstreamUrl);
+        if (forgeInfo && isValidUri(forgeInfo.releasesUrl)) {
+            resolvedChangelog = forgeInfo.releasesUrl;
+        }
     }
     container.changelogUrl = resolvedChangelog || undefined;
 
@@ -885,33 +1071,6 @@ export function resolveContainerMetadata(container: Container): Container {
             container.result.link = undefined;
         }
     }
-
-    // 3. upstreamUrl resolution
-    const containerIdentifier = container.name || container.id;
-    const explicitUpstream =
-        getFirstLabel(labels, UPSTREAM_LABEL_KEYS) ||
-        (typeof container.upstreamUrl === 'string' &&
-        container.upstreamUrl.trim() !== ''
-            ? container.upstreamUrl.trim()
-            : undefined);
-    let resolvedUpstream: string | undefined;
-    if (explicitUpstream) {
-        resolvedUpstream = renderLinkTemplate(explicitUpstream, container);
-        if (resolvedUpstream && !isValidUri(resolvedUpstream)) {
-            log.warn(
-                `Invalid upstream URL "${resolvedUpstream}" for container ${containerIdentifier}, ignoring`,
-            );
-            resolvedUpstream = undefined;
-        }
-    } else {
-        resolvedUpstream = getFirstValidOciUrl(
-            labels,
-            OCI_UPSTREAM_LABEL_KEYS,
-            containerIdentifier,
-            { stripGitSuffix: true },
-        );
-    }
-    container.upstreamUrl = resolvedUpstream || undefined;
 
     // 4. documentationUrl resolution
     const explicitDoc =
@@ -1134,6 +1293,15 @@ function getCooldownStart(container: Container): number | undefined {
     return isNaN(created) ? undefined : created;
 }
 
+// SemVer coercion drops numeric components after the patch number.
+function extraVersionComponents(version: string): string {
+    return tag
+        .extractTagComponents(version)
+        .version.split('.')
+        .slice(3)
+        .join('.');
+}
+
 /**
  * Compute the candidate update kind independently of `container.updateAvailable`
  * so cooldown evaluation can inspect `semverDiff` without triggering recursion.
@@ -1239,7 +1407,11 @@ function computeCandidateUpdateKind(container: Container): ContainerUpdateKind {
                             default:
                                 updateKind.semverDiff = 'unknown';
                         }
-                    } else if (semver.eq(v1, v2)) {
+                    } else if (
+                        semver.eq(v1, v2) &&
+                        extraVersionComponents(container.image.version) ===
+                            extraVersionComponents(container.result.version)
+                    ) {
                         updateKind.semverDiff = 'rebuild';
                     } else {
                         updateKind.semverDiff = 'unknown';
@@ -1254,6 +1426,90 @@ function computeCandidateUpdateKind(container: Container): ContainerUpdateKind {
     return updateKind;
 }
 
+function normalizeSemverDiff(
+    rawDiff: string | null | undefined,
+): ContainerUpdateKind['semverDiff'] {
+    switch (rawDiff) {
+        case 'major':
+        case 'premajor':
+            return 'major';
+        case 'minor':
+        case 'preminor':
+            return 'minor';
+        case 'patch':
+        case 'prepatch':
+            return 'patch';
+        case 'prerelease':
+            return 'prerelease';
+        default:
+            return 'unknown';
+    }
+}
+
+function resolveDelayMsForSemverDiff(
+    container: Container,
+    semverDiff?: ContainerUpdateKind['semverDiff'],
+): number | undefined {
+    let specificMs: number | undefined;
+    switch (semverDiff) {
+        case 'patch':
+            specificMs = parseDurationMs(container.delayPatch);
+            break;
+        case 'minor':
+            specificMs = parseDurationMs(container.delayMinor);
+            break;
+        case 'major':
+            specificMs = parseDurationMs(container.delayMajor);
+            break;
+        default:
+            specificMs = undefined;
+    }
+    if (specificMs !== undefined) {
+        return specificMs;
+    }
+    return parseDurationMs(container.delay);
+}
+
+/**
+ * Check whether any cool-down delay configured on the container is strictly positive.
+ */
+export function hasAnyPositiveDelay(container: Container): boolean {
+    const candidates = [
+        container.delay,
+        container.delayPatch,
+        container.delayMinor,
+        container.delayMajor,
+    ];
+    return candidates.some((value) => {
+        const ms = parseDurationMs(value);
+        return ms !== undefined && ms > 0;
+    });
+}
+
+/**
+ * Resolve the effective cool-down delay in milliseconds for a specific candidate tag
+ * without mutating the container or requiring `container.result` to be set.
+ * Note: an explicit `0s` returns `0` (not `undefined`) and does NOT fall back to `delay`.
+ */
+export function resolveDelayMsForTag(
+    container: Container,
+    candidateTag: string,
+): number | undefined {
+    let semverDiff: ContainerUpdateKind['semverDiff'];
+    if (container.image?.tag?.semver && candidateTag) {
+        const rawDiff = diffSemver(
+            transformTag(
+                container.transformTags,
+                getBaselineTag(container),
+                container,
+            ),
+            transformTag(container.transformTags, candidateTag, container),
+        );
+        semverDiff = normalizeSemverDiff(rawDiff);
+    }
+    return resolveDelayMsForSemverDiff(container, semverDiff);
+}
+
 /**
  * Resolve the effective cool-down delay in milliseconds for a container based on
  * the candidate update's SemVer diff (`patch`, `minor`, `major`), falling back to
@@ -1265,23 +1521,7 @@ export function resolveEffectiveDelayMs(
 ): number | undefined {
     if (isCandidateUpdateAvailable(container)) {
         const { semverDiff } = computeCandidateUpdateKind(container);
-        let specificMs: number | undefined;
-        switch (semverDiff) {
-            case 'patch':
-                specificMs = parseDurationMs(container.delayPatch);
-                break;
-            case 'minor':
-                specificMs = parseDurationMs(container.delayMinor);
-                break;
-            case 'major':
-                specificMs = parseDurationMs(container.delayMajor);
-                break;
-            default:
-                specificMs = undefined;
-        }
-        if (specificMs !== undefined) {
-            return specificMs;
-        }
+        return resolveDelayMsForSemverDiff(container, semverDiff);
     }
     return parseDurationMs(container.delay);
 }
@@ -1555,16 +1795,52 @@ export function hasTransitionedOutOfCooldown(
     return (!wasUpdateAvailable || wasCoolingDown) && isUpdateAvailable;
 }
 
+function snakeCase(input: string): string {
+    return input
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .toLowerCase();
+}
+
+function flattenObject(
+    source: Record<string, unknown>,
+    prefix = '',
+    target: Record<string, unknown> = {},
+): Record<string, unknown> {
+    for (const [rawKey, value] of Object.entries(source)) {
+        const key = snakeCase(rawKey);
+        const newKey = prefix ? `${prefix}_${key}` : key;
+        if (
+            value !== null &&
+            typeof value === 'object' &&
+            !Buffer.isBuffer(value) &&
+            !(value instanceof Date) &&
+            !(value instanceof RegExp)
+        ) {
+            const entries = Object.entries(value as Record<string, unknown>);
+            if (entries.length === 0) {
+                target[newKey] = value;
+            } else {
+                flattenObject(value as Record<string, unknown>, newKey, target);
+            }
+        } else {
+            target[newKey] = value;
+        }
+    }
+    return target;
+}
+
 /**
  * Flatten the container object (useful for k/v based integrations).
  * @param container
  * @returns {*}
  */
 export function flatten(container: Container) {
-    const containerFlatten: any = flat(container, {
-        delimiter: '_',
-        transformKey: (key: string) => snakeCase(key),
-    });
+    const containerFlatten: Record<string, unknown> = flattenObject(
+        container as unknown as Record<string, unknown>,
+    );
     delete containerFlatten.result_changed;
     return containerFlatten;
 }

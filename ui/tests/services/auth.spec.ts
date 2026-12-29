@@ -1,7 +1,7 @@
-import { getUser, loginBasic, logout, getStrategies } from '@/services/auth';
+import { getUser, loginBasic, logout, getStrategies, redirectTo } from '@/services/auth';
 
 // Mock fetch globally
-global.fetch = jest.fn();
+global.fetch = vi.fn();
 
 describe('Auth Service', () => {
   beforeEach(() => {
@@ -119,6 +119,14 @@ describe('Auth Service', () => {
         credentials: 'include'
       });
       expect(strategies).toEqual(mockStrategies);
+    });
+  });
+
+  describe('redirectTo', () => {
+    it('updates window.location.href to the target URL', () => {
+      redirectTo('#oidc-redirect-test');
+      expect(window.location.hash).toBe('#oidc-redirect-test');
+      window.history.replaceState({}, '', '/');
     });
   });
 });

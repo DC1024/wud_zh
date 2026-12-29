@@ -10,8 +10,8 @@
             <v-icon size="28" color="primary">mdi-view-dashboard-outline</v-icon>
           </v-avatar>
           <div>
-            <h1 class="text-h5 font-weight-bold mb-1 text-high-emphasis">What's Up Docker?</h1>
-            <p class="text-body-2 text-medium-emphasis mb-0">
+            <h1 class="text-headline-small font-weight-bold mb-1 text-high-emphasis">What's Up Docker?</h1>
+            <p class="text-body-medium text-medium-emphasis mb-0">
               <span v-if="containersToUpdateCount > 0" class="d-inline-flex align-center text-warning font-weight-medium">
                 <v-icon size="16" class="mr-1">mdi-alert-circle</v-icon>
                 {{ $t('home.updatesAvailable', { n: containersToUpdateCount, s: containersToUpdateCount > 1 ? 's' : '' }) }}
@@ -65,12 +65,12 @@
               <v-avatar color="primary" variant="tonal" size="52" class="rounded-lg">
                 <v-icon size="28" color="primary">{{ containerIcon }}</v-icon>
               </v-avatar>
-              <v-icon color="grey-lighten-1" size="20">mdi-arrow-top-right</v-icon>
+              <v-icon class="text-medium-emphasis" size="20">mdi-arrow-top-right</v-icon>
             </div>
-            <div class="text-h3 font-weight-bold mb-1 text-high-emphasis">
+            <div class="text-display-small font-weight-bold mb-1 text-high-emphasis">
               {{ containersCount }}
             </div>
-            <div class="text-caption font-weight-bold text-grey-darken-1 text-uppercase tracking-wider">
+            <div class="text-body-small font-weight-bold text-medium-emphasis text-uppercase tracking-wider">
               {{ $t('home.containersLabel') }}
             </div>
           </div>
@@ -80,7 +80,7 @@
               <v-btn
                 class="update-status text-none px-0 font-weight-medium"
                 size="small"
-                variant="plain"
+                variant="text"
                 :color="containersToUpdateCount > 0 ? 'warning' : 'success'"
                 :prepend-icon="containersToUpdateCount > 0 ? 'mdi-alert-circle' : 'mdi-check-circle'"
                 to="/containers?update-available=true"
@@ -93,7 +93,7 @@
               </v-btn>
             </div>
             <v-btn
-              variant="plain"
+              variant="text"
               size="small"
               color="primary"
               class="px-0 text-none font-weight-medium"
@@ -119,25 +119,25 @@
               <v-avatar color="warning" variant="tonal" size="52" class="rounded-lg">
                 <v-icon size="28" color="warning">{{ triggerIcon }}</v-icon>
               </v-avatar>
-              <v-icon color="grey-lighten-1" size="20">mdi-arrow-top-right</v-icon>
+              <v-icon class="text-medium-emphasis" size="20">mdi-arrow-top-right</v-icon>
             </div>
-            <div class="text-h3 font-weight-bold mb-1 text-high-emphasis">
+            <div class="text-display-small font-weight-bold mb-1 text-high-emphasis">
               {{ triggersCount }}
             </div>
-            <div class="text-caption font-weight-bold text-grey-darken-1 text-uppercase tracking-wider">
+            <div class="text-body-small font-weight-bold text-medium-emphasis text-uppercase tracking-wider">
               {{ $t('home.triggersLabel') }}
             </div>
           </div>
 
           <div class="mt-4 pt-3 border-t">
             <div class="status-slot mb-2">
-              <span class="text-caption text-medium-emphasis">
+              <span class="text-body-small text-medium-emphasis">
                 <v-icon size="14" color="success" class="mr-1">mdi-check-circle-outline</v-icon>
                 {{ $t('home.automationsActive') }}
               </span>
             </div>
             <v-btn
-              variant="plain"
+              variant="text"
               size="small"
               color="primary"
               class="px-0 text-none font-weight-medium"
@@ -163,25 +163,25 @@
               <v-avatar color="accent" variant="tonal" size="52" class="rounded-lg">
                 <v-icon size="28" color="accent">{{ watcherIcon }}</v-icon>
               </v-avatar>
-              <v-icon color="grey-lighten-1" size="20">mdi-arrow-top-right</v-icon>
+              <v-icon class="text-medium-emphasis" size="20">mdi-arrow-top-right</v-icon>
             </div>
-            <div class="text-h3 font-weight-bold mb-1 text-high-emphasis">
+            <div class="text-display-small font-weight-bold mb-1 text-high-emphasis">
               {{ watchersCount }}
             </div>
-            <div class="text-caption font-weight-bold text-grey-darken-1 text-uppercase tracking-wider">
+            <div class="text-body-small font-weight-bold text-medium-emphasis text-uppercase tracking-wider">
               {{ $t('home.watchersLabel') }}
             </div>
           </div>
 
           <div class="mt-4 pt-3 border-t">
             <div class="status-slot mb-2">
-              <span class="text-caption text-medium-emphasis">
+              <span class="text-body-small text-medium-emphasis">
                 <v-icon size="14" color="success" class="mr-1">mdi-check-circle-outline</v-icon>
                 {{ $t('home.pollingActive') }}
               </span>
             </div>
             <v-btn
-              variant="plain"
+              variant="text"
               size="small"
               color="primary"
               class="px-0 text-none font-weight-medium"
@@ -207,25 +207,25 @@
               <v-avatar color="indigo" variant="tonal" size="52" class="rounded-lg">
                 <v-icon size="28" color="indigo">{{ registryIcon }}</v-icon>
               </v-avatar>
-              <v-icon color="grey-lighten-1" size="20">mdi-arrow-top-right</v-icon>
+              <v-icon class="text-medium-emphasis" size="20">mdi-arrow-top-right</v-icon>
             </div>
-            <div class="text-h3 font-weight-bold mb-1 text-high-emphasis">
+            <div class="text-display-small font-weight-bold mb-1 text-high-emphasis">
               {{ registriesCount }}
             </div>
-            <div class="text-caption font-weight-bold text-grey-darken-1 text-uppercase tracking-wider">
+            <div class="text-body-small font-weight-bold text-medium-emphasis text-uppercase tracking-wider">
               {{ $t('home.registriesLabel') }}
             </div>
           </div>
 
           <div class="mt-4 pt-3 border-t">
             <div class="status-slot mb-2">
-              <span class="text-caption text-medium-emphasis">
+              <span class="text-body-small text-medium-emphasis">
                 <v-icon size="14" color="success" class="mr-1">mdi-check-circle-outline</v-icon>
                 {{ $t('home.registriesSynced') }}
               </span>
             </div>
             <v-btn
-              variant="plain"
+              variant="text"
               size="small"
               color="primary"
               class="px-0 text-none font-weight-medium"

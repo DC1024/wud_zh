@@ -53,6 +53,7 @@ sync_ops_assets() {
 ( sync_ops_assets ) || true
 
 # Node 24 runtime proxy support: enable --use-env-proxy when proxy env vars are set
+# Node.js runtime proxy support: enable --use-env-proxy when proxy env vars are set
 if [ -n "${HTTP_PROXY:-}" ] || [ -n "${HTTPS_PROXY:-}" ] || \
    [ -n "${http_proxy:-}" ] || [ -n "${https_proxy:-}" ] || \
    [ -n "${ALL_PROXY:-}" ] || [ -n "${all_proxy:-}" ]; then

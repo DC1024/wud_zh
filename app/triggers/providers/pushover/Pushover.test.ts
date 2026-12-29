@@ -1,15 +1,11 @@
 // @ts-nocheck
+import { httpRequest } from '../../../http/client';
 import { ValidationError } from 'joi';
 
-jest.mock(
-    'pushover-notifications',
-    () =>
-        class Push {
-            send(message, cb) {
-                cb(undefined, message);
-            }
-        },
-);
+jest.mock('../../../http/client', () => ({
+    httpRequest: jest.fn(),
+}));
+const mockedHttpRequest = httpRequest as unknown as jest.Mock;
 
 import Pushover from './Pushover';
 import { testTriggerProvider } from '../TriggerTestHelper';
@@ -31,10 +27,17 @@ const configurationValid = {
         'New ${container.updateKind.kind} found for container ${container.name}',
 
     simplebody:
-        'Container ${container.name} running with ${container.updateKind.kind} ${container.updateKind.localValue} can be updated to ${container.updateKind.kind} ${container.updateKind.remoteValue}${container.result && container.result.link ? "\\n" + container.result.link : ""}',
+        'Container ${container.name} running with ${container.updateKind.kind} ${container.updateKind.localValue} can be updated to ${container.updateKind.kind} ${container.updateKind.remoteValue}${digestVersions}${container.result && container.result.link ? "\\n" + container.result.link : ""}',
 
     batchtitle: '${containers.length} updates available',
 };
+
+beforeEach(() => {
+    jest.resetAllMocks();
+    mockedHttpRequest.mockImplementation(({ body }) =>
+        Promise.resolve({ data: body }),
+    );
+});
 
 testTriggerProvider(Pushover, configurationValid);
 
@@ -108,7 +111,7 @@ test('maskConfiguration should mask sensitive data', async () => {
         device: undefined,
         auto: true,
         simplebody:
-            'Container ${container.name} running with ${container.updateKind.kind} ${container.updateKind.localValue} can be updated to ${container.updateKind.kind} ${container.updateKind.remoteValue}${container.result && container.result.link ? "\\n" + container.result.link : ""}',
+            'Container ${container.name} running with ${container.updateKind.kind} ${container.updateKind.localValue} can be updated to ${container.updateKind.kind} ${container.updateKind.remoteValue}${digestVersions}${container.result && container.result.link ? "\\n" + container.result.link : ""}',
 
         simpletitle:
             'New ${container.updateKind.kind} found for container ${container.name}',
@@ -148,16 +151,72 @@ test('trigger should send message to pushover', async () => {
             semverDiff: 'major',
         },
     };
-    const result = await pushover.trigger(container);
-    expect(result).toStrictEqual({
-        device: undefined,
-        message:
-            'Container container1 running with tag 1.0.0 can be updated to tag 2.0.0',
-        priority: 0,
-        sound: 'pushover',
-        html: 0,
-        title: 'New tag found for container container1',
+    await pushover.trigger(container);
+    expect(mockedHttpRequest).toHaveBeenCalledWith({
+        method: 'POST',
+        url: 'https://api.pushover.net/1/messages.json',
+        body: {
+            user: 'user',
+            token: 'token',
+            message:
+                'Container container1 running with tag 1.0.0 can be updated to tag 2.0.0',
+            priority: 0,
+            sound: 'pushover',
+            html: 0,
+            title: 'New tag found for container container1',
+        },
     });
+});
+
+test('trigger should include device, ttl, expire, and retry when configured', async () => {
+    pushover.configuration = {
+        ...configurationValid,
+        device: 'iphone',
+        priority: 2,
+        retry: 60,
+        expire: 3600,
+        ttl: 600,
+    };
+    await pushover.sendMessage({ title: 'Alert', message: 'Urgent update' });
+    expect(mockedHttpRequest).toHaveBeenCalledWith({
+        method: 'POST',
+        url: 'https://api.pushover.net/1/messages.json',
+        body: {
+            user: 'user',
+            token: 'token',
+            device: 'iphone',
+            priority: 2,
+            retry: 60,
+            expire: 3600,
+            ttl: 600,
+            sound: 'pushover',
+            html: 0,
+            title: 'Alert',
+            message: 'Urgent update',
+        },
+    });
+});
+
+test('trigger should omit ttl when ttl is 0', async () => {
+    pushover.configuration = {
+        ...configurationValid,
+        ttl: 0,
+    };
+    await pushover.sendMessage({ title: 'Alert', message: 'Body' });
+    expect(mockedHttpRequest).toHaveBeenCalledWith({
+        method: 'POST',
+        url: 'https://api.pushover.net/1/messages.json',
+        body: {
+            user: 'user',
+            token: 'token',
+            priority: 0,
+            sound: 'pushover',
+            html: 0,
+            title: 'Alert',
+            message: 'Body',
+        },
+    });
+    expect(mockedHttpRequest.mock.calls[0][0].body.ttl).toBeUndefined();
 });
 
 test('triggerBatch should send batch notification', async () => {
@@ -180,14 +239,19 @@ test('triggerBatch should send batch notification', async () => {
             },
         },
     ];
-    const result = await pushover.triggerBatch(containers);
-    expect(result).toStrictEqual({
-        device: undefined,
-        message:
-            '- Container container1 running with tag 1.0.0 can be updated to tag 2.0.0\n- Container container2 running with tag 1.1.0 can be updated to tag 2.1.0',
-        priority: 0,
-        sound: 'pushover',
-        html: 0,
-        title: '2 updates available',
+    await pushover.triggerBatch(containers);
+    expect(mockedHttpRequest).toHaveBeenCalledWith({
+        method: 'POST',
+        url: 'https://api.pushover.net/1/messages.json',
+        body: {
+            user: 'user',
+            token: 'token',
+            message:
+                '- Container container1 running with tag 1.0.0 can be updated to tag 2.0.0\n- Container container2 running with tag 1.1.0 can be updated to tag 2.1.0',
+            priority: 0,
+            sound: 'pushover',
+            html: 0,
+            title: '2 updates available',
+        },
     });
 });

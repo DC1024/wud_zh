@@ -1,9 +1,8 @@
+import crypto from 'crypto';
+import os from 'os';
 import express from 'express';
 import session from 'express-session';
-import passport from 'passport';
-import { Strategy as BearerStrategy } from 'passport-http-bearer';
-import { v5 as uuidV5 } from 'uuid';
-import getmac from 'getmac';
+import passport, { Strategy } from 'passport';
 import * as registry from '../registry';
 import log from '../log';
 import { getVersion, wudEnvVars } from '../configuration';
@@ -20,6 +19,62 @@ import {
     UserPreferences,
 } from '../store/user';
 import { verifyToken } from '../store/token';
+
+export type BearerVerifyDone = (
+    err: unknown,
+    user?: Express.User | false,
+) => void;
+
+export type BearerVerifyFunction = (
+    token: string,
+    done: BearerVerifyDone,
+) => void;
+
+/**
+ * HTTP Bearer Token Strategy extending Passport Strategy directly.
+ */
+export class BearerStrategy extends Strategy {
+    public name = 'bearer';
+    private readonly verify: BearerVerifyFunction;
+
+    constructor(verify: BearerVerifyFunction) {
+        super();
+        this.verify = verify;
+    }
+
+    authenticate(req: express.Request): void {
+        const headers = req.headers as
+            Record<string, string | string[] | undefined> | undefined;
+        const rawAuth = headers
+            ? headers.authorization || headers.Authorization
+            : undefined;
+        const authorization = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+
+        if (!authorization) {
+            return this.fail(401);
+        }
+
+        const parts = authorization.split(' ');
+        if (parts.length !== 2) {
+            return this.fail(400);
+        }
+
+        const [scheme, token] = parts;
+        if (!/^Bearer$/i.test(scheme) || !token) {
+            return this.fail(401);
+        }
+
+        this.verify(token, (err, user) => {
+            if (err) {
+                return this.error(err);
+            }
+            if (!user) {
+                return this.fail(401);
+            }
+            this.success(user);
+        });
+    }
+}
 
 export interface SessionUser {
     id: string;
@@ -139,6 +194,45 @@ function getCookieMaxAge(days: number) {
 }
 
 /**
+ * Generate an RFC 4122 version 5 (SHA-1) UUID.
+ */
+export function uuidv5(name: string, namespace: string): string {
+    const namespaceBytes = Buffer.from(namespace.replace(/-/g, ''), 'hex');
+    const hash = crypto
+        .createHash('sha1')
+        .update(namespaceBytes)
+        .update(Buffer.from(name, 'utf8'))
+        .digest();
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    const hex = hash.subarray(0, 16).toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Resolve the first deterministic non-internal, non-zero MAC address.
+ */
+export function getMacAddress(): string {
+    const interfaces = os.networkInterfaces();
+    for (const name of Object.keys(interfaces).sort()) {
+        const entries = interfaces[name];
+        if (!entries) {
+            continue;
+        }
+        for (const entry of entries) {
+            if (
+                !entry.internal &&
+                entry.mac &&
+                entry.mac !== '00:00:00:00:00:00'
+            ) {
+                return entry.mac;
+            }
+        }
+    }
+    return '00:00:00:00:00:00';
+}
+
+/**
  * Get the configured session secret, or the version and MAC-bound fallback.
  */
 export function getSessionSecretKey() {
@@ -157,8 +251,8 @@ export function getSessionSecretKey() {
         return configuredSecret;
     }
 
-    const stringToHash = `wud.${getVersion()}.${getmac()}`;
-    return uuidV5(stringToHash, WUD_NAMESPACE);
+    const stringToHash = `wud.${getVersion()}.${getMacAddress()}`;
+    return uuidv5(stringToHash, WUD_NAMESPACE);
 }
 
 /**

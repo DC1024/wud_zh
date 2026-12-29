@@ -8,7 +8,7 @@
         'is-offline': state === 'offline'
       }"
     ></div>
-    <span v-if="state === 'offline'" class="status-text text-caption ml-2">{{ t('connection.reconnect') }}</span>
+    <span v-if="state === 'offline'" class="status-text text-body-small ml-2">{{ t('connection.reconnect') }}</span>
   </div>
 </template>
 

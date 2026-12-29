@@ -269,6 +269,64 @@ describe('imageConfig watcher helper', () => {
             expect(result.created).toBe('2026-11-08T09:00:00Z');
         });
 
+        test('retains existing tag-only candidate metadata for legacy rows without a digest', async () => {
+            const previous = {
+                tag: '1.1.0',
+                created: '2026-01-01T00:00:00Z',
+                version: '1.1.0',
+            };
+            jest.mocked(storeContainer.getContainer).mockReturnValue({
+                result: previous,
+            } as ReturnType<typeof storeContainer.getContainer>);
+            const result = {};
+            await resolveCandidateConfig({
+                registryProvider: mockRegistry,
+                container: mockContainer,
+                candidateTag: previous.tag,
+                candidateRemoteDigest: {
+                    version: 2,
+                    digest: 'sha256:platform',
+                },
+                result,
+            });
+            expect(result).toEqual({
+                created: previous.created,
+                version: previous.version,
+            });
+            expect(mockRegistry.getImageConfig).not.toHaveBeenCalled();
+        });
+
+        test('does not reuse metadata from a different direct manifest under the same tag', async () => {
+            jest.mocked(storeContainer.getContainer).mockReturnValue({
+                result: {
+                    tag: '1.1.0',
+                    digest: 'sha256:old',
+                    created: '2026-01-01T00:00:00Z',
+                    version: '1.1.0',
+                },
+            } as ReturnType<typeof storeContainer.getContainer>);
+            mockRegistry.getImageConfig.mockResolvedValue({
+                created: '2026-02-01T00:00:00Z',
+                version: '1.1.1',
+            });
+            const result = {};
+            await resolveCandidateConfig({
+                registryProvider: mockRegistry,
+                container: mockContainer,
+                candidateTag: '1.1.0',
+                candidateRemoteDigest: {
+                    version: 2,
+                    digest: 'sha256:new',
+                    configDigest: 'sha256:config',
+                },
+                result,
+            });
+            expect(result).toEqual({
+                created: '2026-02-01T00:00:00Z',
+                version: '1.1.1',
+            });
+        });
+
         test('should assign candidateRemoteDigest.created if present', async () => {
             const result: any = {};
             await resolveCandidateConfig({
@@ -403,6 +461,61 @@ describe('imageConfig watcher helper', () => {
             );
             expect(result.created).toBe('2026-11-08T11:30:00Z');
             expect(result.version).toBe('2.0.0');
+        });
+
+        test('propagates and caches result.revision without extra registry round-trips', async () => {
+            mockRegistry.getImageConfig.mockResolvedValue({
+                created: '2026-11-08T11:30:00Z',
+                version: '2.0.0',
+                revision: 'deadbeef1234',
+            });
+            (storeContainer.getContainer as jest.Mock).mockReturnValue(
+                undefined,
+            );
+
+            const firstResult: Record<string, any> = {
+                tag: 'latest',
+                digest: 'sha256:new',
+            };
+            await resolveDigestConfig({
+                registryProvider: mockRegistry,
+                container: mockContainer,
+                imageToGetDigestFrom: mockContainer.image,
+                remoteDigest: {
+                    version: 2,
+                    digest: 'sha256:new',
+                    configDigest: 'sha256:new-cfg',
+                },
+                result: firstResult,
+                logContainer: mockLog,
+            });
+            expect(firstResult.revision).toBe('deadbeef1234');
+            expect(mockRegistry.getImageConfig).toHaveBeenCalledTimes(1);
+
+            // Second call with cached previousResult reuses revision without calling getImageConfig again
+            mockRegistry.getImageConfig.mockClear();
+            (storeContainer.getContainer as jest.Mock).mockReturnValue({
+                ...mockContainer,
+                result: { ...firstResult },
+            });
+            const secondResult: Record<string, any> = {
+                tag: 'latest',
+                digest: 'sha256:new',
+            };
+            await resolveDigestConfig({
+                registryProvider: mockRegistry,
+                container: mockContainer,
+                imageToGetDigestFrom: mockContainer.image,
+                remoteDigest: {
+                    version: 2,
+                    digest: 'sha256:new',
+                    configDigest: 'sha256:new-cfg',
+                },
+                result: secondResult,
+                logContainer: mockLog,
+            });
+            expect(secondResult.revision).toBe('deadbeef1234');
+            expect(mockRegistry.getImageConfig).not.toHaveBeenCalled();
         });
     });
 });

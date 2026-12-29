@@ -27,10 +27,10 @@
         <v-avatar color="primary" variant="tonal" size="64" class="mb-3 rounded-lg">
           <v-img :src="logo" max-width="40" max-height="40" alt="WUD logo" />
         </v-avatar>
-        <h1 class="text-h5 font-weight-bold text-high-emphasis mb-1">
+        <h1 class="text-headline-small font-weight-bold text-high-emphasis mb-1">
           {{ $t('login.title') }}
         </h1>
-        <p class="text-body-2 text-medium-emphasis mb-0">
+        <p class="text-body-medium text-medium-emphasis mb-0">
           {{ $t('login.subtitle') }}
         </p>
       </div>
@@ -78,7 +78,7 @@
 <script lang="ts">
 import { computed, inject, defineComponent } from "vue";
 import { useI18n } from "vue-i18n";
-import { getOidcRedirection, getStrategies } from "@/services/auth";
+import { getOidcRedirection, getStrategies, redirectTo } from "@/services/auth";
 import { isDemoMode } from "@/services/mock";
 import { currentLocale, setLocale } from "@/i18n";
 import LoginBasic from "@/components/LoginBasic.vue";
@@ -214,7 +214,7 @@ export default defineComponent({
           nextUrl,
         );
         if (redirection && redirection.url) {
-          window.location.href = redirection.url;
+          redirectTo(redirection.url);
           return;
         }
         throw new Error(
